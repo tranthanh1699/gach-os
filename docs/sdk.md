@@ -1,4 +1,4 @@
-# gach SDK (v8): viết app cài thêm cho gach-os
+# gach SDK (v9): viết app cài thêm cho gach-os
 
 App cài thêm là một **gói `.gapp`** chứa mã Lua 5.4, tương tự file `.jar` trên Nokia S60 hay `.apk` trên Android. Gói chạy trong máy ảo có sandbox, nên cùng một gói chạy được trên mọi board gach-os, bất kể chip hay kích thước màn hình.
 
@@ -346,6 +346,37 @@ gach.log.w("retry", attempt)
 
 Dữ liệu lưu trong `apps/<id>/data.ini` trên thẻ SD và **được giữ lại khi nâng cấp** app. Gỡ app thì dữ liệu bị xóa theo.
 
+### gach.fs (SDK v9, manifest `sdk=9`)
+
+File cho app, trong sandbox. App chỉ thấy hai vùng:
+
+| Đường dẫn | Là | Quyền |
+| :--- | :--- | :--- |
+| `proc/...` (`version`, `uptime`, `meminfo`, `cpu`, `tasks`, `wifi`, `apps`, `mounts`) | Trạng thái hệ thống, **chỉ đọc**, sinh lúc đọc | Không cần |
+| Mọi đường dẫn khác, VD `"notes/a.txt"` | Thư mục riêng của app trên **flash** (`data/apps/<id>/`), đọc / ghi | `permissions=storage` |
+
+Thư mục riêng: app khác không thấy, **giữ lại khi cập nhật** app, **xóa khi gỡ** app; còn khi rút thẻ SD. `..` và `\`
+bị từ chối (lỗi Lua); `/` ở đầu bị bỏ qua.
+
+| Hàm | Mô tả |
+| :--- | :--- |
+| `read(path [, offset [, max]]) -> string \| nil, err` | Đọc tối đa `max` byte (mặc định và trần: 16384) từ `offset`. Qua cuối file: `""`. File lớn: đọc từng khúc bằng `offset` |
+| `write(path, data) -> true \| nil, err` | Ghi đè cả file (≤ 16384 byte / lần), tự tạo thư mục cha |
+| `list([path]) -> { {name=, dir=, size=}, ... } \| nil, err` | Liệt kê (tối đa 128 mục); `list()` = gốc thư mục riêng, `list("proc")` |
+| `exists(path) -> bool, is_dir` | Có tồn tại không |
+| `stat(path) -> {size=, dir=, mtime=} \| nil, err` | Thông tin (file trong `proc/` báo size 0: đọc tới hết) |
+| `mkdir(path) -> true \| nil, err` | Tạo thư mục (cả cha) |
+| `remove(path) -> true \| nil, err` | Xóa file hoặc thư mục rỗng (không xóa được gốc thư mục riêng) |
+
+Lỗi dùng sai (thiếu quyền, đường dẫn thoát sandbox, ghi vào `proc/`, dữ liệu quá 16 KiB) là lỗi Lua; lỗi I/O (không có
+file, flash đầy) trả `nil, err`. Ghi flash chậm (~80 KB/s): ghi file lớn nên chia nhỏ hoặc tránh ghi liên tục.
+
+```lua
+local mem = gach.fs.read("proc/meminfo")              -- "internal_free_kb 100\n..."
+gach.fs.write("save/slot1.json", state_json)          -- cần permissions=storage
+for _, e in ipairs(gach.fs.list("save") or {}) do print(e.name, e.size) end
+```
+
 ### gach.app, gach.sdk_version, print
 
 | Hàm | Mô tả |
@@ -367,6 +398,7 @@ Thư viện Lua có sẵn: `string`, `table`, `math`, `utf8`, `coroutine` và c�
 | Timer | 32 / app | Lỗi `too many timers` |
 | Ảnh / canvas (SDK v8) | 256 ảnh, tổng 8 MiB / app (gồm bộ đệm canvas) | Lỗi `asset memory full` |
 | Sprite `gach.game` (SDK v8) | 1024; 64 sheet; 16 nhóm; 8 lớp | Lỗi `too many sprites` |
+| `gach.fs` (SDK v9) | 16 KiB / lần read hoặc write; 128 mục / list; thư mục riêng chung 8000 KB flash với hệ thống | Lỗi Lua / `nil, err` |
 | App cài đồng thời | 128 | Báo lỗi `too many apps installed`, gói được giữ lại trong `/install` |
 | App script mở cùng lúc | 1 (mở app khác sẽ đóng app trước) | |
 

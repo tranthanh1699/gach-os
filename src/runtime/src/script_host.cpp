@@ -73,6 +73,7 @@ void* arena_alloc(void* p_ud, void* p_ptr, size_t old_size, size_t new_size)
 
 constexpr uint8_t SDK_SCALED_UI = 3U; /**< Từ SDK v3: kích thước app tính theo dp, font co giãn. */
 constexpr uint8_t SDK_GRAPHICS = 8U;  /**< Từ SDK v8: ảnh, canvas, gach.game. */
+constexpr uint8_t SDK_FILES = 9U;     /**< Từ SDK v9: gach.fs (proc/ + thư mục riêng trên flash). */
 
 // ---- SDK v4: widget hiển thị số liệu ----
 constexpr uint32_t GAUGE_TRACK_COLOR = 0x2C2C2EU;  /**< Nền rãnh bar/arc, lưới chart. */
@@ -1417,6 +1418,10 @@ struct ScriptHost::Sdk {
         if (host_of(p_lua)->m_manifest.sdk >= SDK_GRAPHICS) {
             register_game(p_lua);
             lua_setfield(p_lua, -2, "game");
+        }
+        if (host_of(p_lua)->m_manifest.sdk >= SDK_FILES) {
+            register_fs(p_lua);
+            lua_setfield(p_lua, -2, "fs");
         }
         add_table(p_lua, "net", NET);
         add_table(p_lua, "json", JSON);

@@ -81,6 +81,7 @@ private:
     friend struct UiV6; // Bindings SDK v6 (script_ui.cpp).
     friend struct UiV8; // Bindings SDK v8: ảnh, canvas (script_image.cpp).
     friend struct GameApi; // Bindings SDK v8: gach.game (script_game.cpp).
+    friend struct FsApi;   // Bindings SDK v9: gach.fs (script_fs.cpp).
 
     /** @brief Một callback gach.ui.on: (widget, loại sự kiện) -> hàm Lua. handle = 0 là ô trống. */
     struct EventBinding {
@@ -101,6 +102,7 @@ private:
     static void register_ui_v6(lua_State* p_lua); /**< Thêm hàm v6 vào bảng gach.ui đang ở đỉnh stack. */
     static void register_ui_v8(lua_State* p_lua); /**< Thêm hàm v8 (ảnh, canvas) vào bảng gach.ui ở đỉnh stack. */
     static void register_game(lua_State* p_lua);  /**< Đẩy bảng gach.game mới lên stack. */
+    static void register_fs(lua_State* p_lua);    /**< Đẩy bảng gach.fs mới lên stack (SDK v9). */
     /** @brief Ảnh của app theo đường dẫn ở arg (lỗi Lua nếu không nạp được). */
     static const lv_image_dsc_t* image_dsc_arg(lua_State* p_lua, int arg);
     void reset_game(); /**< Hủy scene, bỏ mọi callback game (trước khi đóng VM). */

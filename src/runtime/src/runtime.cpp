@@ -338,6 +338,9 @@ common::Status uninstall(const char* p_id)
     char app_dir[PATH_BUF_LEN];
     (void)join_path(app_dir, sizeof(app_dir), APPS_DIR, p_id);
     p_slot->unbind();
+    char data_dir[PATH_BUF_LEN];
+    (void)std::snprintf(data_dir, sizeof(data_dir), "data/apps/%s", p_id); // Thư mục riêng gach.fs (flash).
+    (void)remove_tree(*s_p_fs, data_dir);
     status = remove_tree(*s_p_fs, app_dir);
     if (!common::is_ok(status)) {
         set_error(p_id, "remove failed");
