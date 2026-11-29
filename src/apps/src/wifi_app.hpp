@@ -36,6 +36,8 @@ private:
     static void on_scan_clicked(lv_event_t* p_event);
     static void on_disconnect_clicked(lv_event_t* p_event);
     static void on_network_clicked(lv_event_t* p_event);
+    static void on_forget_clicked(lv_event_t* p_event);
+    void add_saved_section();
     static void on_keyboard_event(lv_event_t* p_event);
     static void on_join_clicked(lv_event_t* p_event);
     static void on_cancel_clicked(lv_event_t* p_event);
@@ -50,6 +52,8 @@ private:
     lv_obj_t* m_p_password;
     lv_timer_t* m_p_timer;
     uint32_t m_shown_generation;
+    size_t m_shown_saved_count;  /**< Số mạng đã lưu lúc dựng danh sách (đổi -> dựng lại). */
+    bool m_needs_rebuild;        /**< Dựng lại ở lần refresh sau (không xóa hàng ngay trong sự kiện của nó). */
     char m_selected_ssid[fw::WIFI_SSID_BUF_LEN];
 };
 

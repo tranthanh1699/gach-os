@@ -275,6 +275,8 @@ const HelpEntry HELP[] = {
     {"ui", "input drag x1 y1 x2 y2 [hold_ms] [ms]", "long press then drag (move an icon)"},
     {"ui", "input down x y | input move x y | input up x y", "live touch, returns at once (gach mirror)"},
     {"ui", "mirror start [fps] [quality] | stop | key | stat", "stream the screen as JPEG over USB (gach mirror)"},
+    {"system", "wifi [status] | saved | save <ssid> [pass] | forget <ssid> | connect <ssid> [pass] | disconnect",
+     "Wi-Fi state and saved networks (auto-connects to the strongest known one)"},
     {"ui", "screenshot [scale] [file.png]", "[pc] capture the screen (scale 1-8, default 4 = 320x200) to a PNG"},
     {"ui", "perf [reset|bench]", "redraw statistics / full-screen redraw benchmark"},
     {"ui", "uidiag", "UI task state (works even when the UI hangs)"},
@@ -882,6 +884,8 @@ void on_command(const Frame& frame)
         s_p_devices->p_system->restart();
     } else if (bridge_fs_command(id, argc, args, *s_p_devices)) {
         // Lệnh filesystem (bridge_fs.cpp) – thay ls / mkdir / rm cũ.
+    } else if (bridge_wifi_command(id, argc, args)) {
+        // Wi-Fi: trạng thái, mạng đã lưu, lưu / quên / kết nối (bridge_wifi.cpp).
     } else if (bridge_mirror_command(id, argc, args, *s_p_devices)) {
         // Phản chiếu màn hình qua USB (bridge_mirror.cpp).
     } else if (bridge_input_command(id, argc, args)) {

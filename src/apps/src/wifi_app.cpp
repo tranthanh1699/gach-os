@@ -5,6 +5,7 @@
 #include "wifi_app.hpp"
 
 #include <cstdio>
+#include <cstring>
 
 #include "common/string_utils.hpp"
 #include "framework/list_view.hpp"
@@ -22,6 +23,9 @@ constexpr uint32_t REFRESH_PERIOD_MS = 500U;
 constexpr int32_t HEADER_BUTTON_SIZE = 36;
 constexpr size_t ITEM_TEXT_LEN = 64U;
 constexpr size_t STATUS_TEXT_LEN = 80U;
+constexpr int32_t SECTION_PAD_TOP = 14;  /**< dp – khoảng trước tiêu đề "SAVED NETWORKS". */
+constexpr int32_t SECTION_PAD_HOR = 10;  /**< dp */
+constexpr int32_t FORGET_BTN_HEIGHT = 30; /**< dp */
 // ---- Màn nhập mật khẩu (dp) – ô nhập ở giữa phần trên, bàn phím hệ thống (fw::keyboard) ở đáy ----
 constexpr uint32_t COLOR_KEY_SPECIAL = fw::keyboard::COLOR_KEY_SPECIAL;
 constexpr uint32_t COLOR_ACCENT = fw::palette::ACCENT;
@@ -66,7 +70,7 @@ lv_obj_t* icon_button(lv_obj_t* p_parent, const char* p_symbol, lv_event_cb_t cb
 WifiApp::WifiApp()
     : fw::App(INFO), m_p_root(nullptr), m_p_status(nullptr), m_p_scan_btn(nullptr), m_p_disconnect_btn(nullptr),
       m_p_list(nullptr), m_p_dialog(nullptr), m_p_password(nullptr), m_p_timer(nullptr), m_shown_generation(0U),
-      m_selected_ssid{}
+      m_shown_saved_count(0U), m_needs_rebuild(false), m_selected_ssid{}
 {
 }
 
@@ -146,8 +150,11 @@ void WifiApp::refresh()
         lv_obj_remove_state(m_p_scan_btn, LV_STATE_DISABLED);
     }
 
-    if (wifi.scan_generation() != m_shown_generation) {
+    if ((wifi.scan_generation() != m_shown_generation) || (wifi.saved_count() != m_shown_saved_count) ||
+        m_needs_rebuild) {
         m_shown_generation = wifi.scan_generation();
+        m_shown_saved_count = wifi.saved_count();
+        m_needs_rebuild = false;
         rebuild_list();
     }
 }
@@ -188,12 +195,35 @@ void WifiApp::rebuild_list()
     for (size_t index = 0U; index < wifi.network_count(); ++index) {
         const fw::WifiNetwork* const p_net = wifi.network_at(index);
         char text[ITEM_TEXT_LEN] = {};
-        (void)std::snprintf(text, sizeof(text), "%s  %ddBm%s", p_net->ssid, static_cast<int>(p_net->rssi),
-                            p_net->secure ? "" : "  (open)");
+        (void)std::snprintf(text, sizeof(text), "%s  %ddBm%s%s", p_net->ssid, static_cast<int>(p_net->rssi),
+                            p_net->secure ? "" : "  (open)", wifi.is_saved(p_net->ssid) ? "  (saved)" : "");
         lv_obj_t* const p_item = fw::list_view::add(m_p_list, LV_SYMBOL_WIFI, text);
         // Lưu chỉ số mạng trong user data (không cấp phát).
         lv_obj_set_user_data(p_item, reinterpret_cast<void*>(static_cast<uintptr_t>(index)));
         lv_obj_add_event_cb(p_item, &WifiApp::on_network_clicked, LV_EVENT_CLICKED, this);
+    }
+    add_saved_section();
+}
+
+void WifiApp::add_saved_section()
+{
+    const fw::WifiService& wifi = context().services.wifi();
+    if (wifi.saved_count() == 0U) {
+        return;
+    }
+    lv_obj_t* const p_title = ui::label(m_p_list, "SAVED NETWORKS", fw::theme::font_small(), fw::theme::COLOR_TEXT_MUTED);
+    lv_obj_set_style_pad_top(p_title, fw::theme::px(SECTION_PAD_TOP), 0);
+    lv_obj_set_style_pad_hor(p_title, fw::theme::px(SECTION_PAD_HOR), 0);
+    for (size_t index = 0U; index < wifi.saved_count(); ++index) {
+        lv_obj_t* const p_row = fw::list_view::add(m_p_list, LV_SYMBOL_SAVE, wifi.saved_at(index));
+        lv_obj_t* const p_text = lv_obj_get_child(p_row, -1);
+        if (p_text != nullptr) {
+            lv_obj_set_flex_grow(p_text, 1); // Nút Quên dạt sang phải.
+        }
+        lv_obj_t* const p_forget = action_button(p_row, LV_SYMBOL_TRASH " Forget", fw::theme::COLOR_DANGER,
+                                                 &WifiApp::on_forget_clicked, this);
+        lv_obj_set_height(p_forget, fw::theme::px(FORGET_BTN_HEIGHT));
+        lv_obj_set_user_data(p_forget, reinterpret_cast<void*>(static_cast<uintptr_t>(index)));
     }
 }
 
@@ -204,6 +234,12 @@ void WifiApp::select_network(size_t index)
         return;
     }
     (void)common::copy_string(m_selected_ssid, sizeof(m_selected_ssid), p_net->ssid);
+    fw::WifiService& wifi = context().services.wifi();
+    if (wifi.is_saved(p_net->ssid)) {
+        (void)wifi.connect_saved(p_net->ssid); // Đã từng vào được: dùng mật khẩu đã nhớ.
+        refresh();
+        return;
+    }
     if (p_net->secure) {
         open_password_dialog();
     } else {
@@ -297,8 +333,26 @@ void WifiApp::on_scan_clicked(lv_event_t* p_event)
 void WifiApp::on_disconnect_clicked(lv_event_t* p_event)
 {
     auto* const p_self = static_cast<WifiApp*>(lv_event_get_user_data(p_event));
-    (void)p_self->context().services.wifi().disconnect(true); // Ngắt chủ động = quên mạng.
+    (void)p_self->context().services.wifi().disconnect(false); // Giữ mạng đã lưu (quên ở mục SAVED NETWORKS).
     p_self->refresh();
+}
+
+void WifiApp::on_forget_clicked(lv_event_t* p_event)
+{
+    auto* const p_self = static_cast<WifiApp*>(lv_event_get_user_data(p_event));
+    void* const p_data = lv_obj_get_user_data(lv_event_get_current_target_obj(p_event));
+    fw::WifiService& wifi = p_self->context().services.wifi();
+    const char* const p_ssid = wifi.saved_at(static_cast<size_t>(reinterpret_cast<uintptr_t>(p_data)));
+    if (p_ssid != nullptr) {
+        char ssid[fw::WIFI_SSID_BUF_LEN];
+        (void)common::copy_string(ssid, sizeof(ssid), p_ssid);
+        if (std::strcmp(ssid, wifi.current_ssid()) == 0) {
+            (void)wifi.disconnect(true);
+        } else {
+            (void)wifi.forget(ssid);
+        }
+    }
+    p_self->m_needs_rebuild = true; // Không xóa hàng chứa nút ngay trong sự kiện của chính nó.
 }
 
 void WifiApp::on_network_clicked(lv_event_t* p_event)

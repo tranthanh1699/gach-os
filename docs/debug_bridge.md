@@ -41,6 +41,9 @@ tools/gach input swipe 900 400 300 400           # vuốt; drag x1 y1 x2 y2 [hol
 tools/gach input down 640 600; tools/gach input move 640 300; tools/gach input up 640 300   # chạm trực tiếp, trả lời ngay
 tools/gach mirror                                # xem + điều khiển màn hình trong trình duyệt (kiểu scrcpy, cần USB3)
 tools/gach dmesg -p                              # log của lần chạy trước (trước reboot / panic / watchdog)
+tools/gach wifi | wifi saved                     # trạng thái Wi-Fi; mạng đã lưu (tối đa 8, mới dùng trước)
+tools/gach wifi save <ssid> <pass>               # cài sẵn mạng từ máy tính (không cần chạm màn hình)
+tools/gach wifi forget <ssid> | connect <ssid> [pass] | disconnect
 tools/gach server | kill-server                  # gach server (tự chạy nền như adb server)
 # trong gach shell: uidiag – trạng thái task UI không cần khóa (vòng lặp, phase, đứng bao lâu) khi nghi UI treo
 ```

@@ -65,6 +65,9 @@ bool bridge_store_command(uint8_t id, size_t argc, char* const p_args[]);
  */
 bool bridge_input_command(uint8_t id, size_t argc, char* const p_args[]);
 
+/** @brief Lệnh `wifi ...` (bridge_wifi.cpp). @return false nếu không phải lệnh wifi. */
+bool bridge_wifi_command(uint8_t id, size_t argc, char* const p_args[]);
+
 /** @brief Lệnh `mirror start|stop|key|stat` (bridge_mirror.cpp). @return false nếu không phải lệnh mirror. */
 bool bridge_mirror_command(uint8_t id, size_t argc, char* const p_args[], const hal::Devices& devices);
 
