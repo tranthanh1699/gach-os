@@ -63,10 +63,8 @@ Chi tiết: [docs/architecture.md](docs/architecture.md) · Quy tắc cho AI age
 
 ## Lộ trình
 
-- [ ] Platform `host` (SDL2) để chạy/kiểm thử UI trên PC
-- [ ] Flush DMA bất đồng bộ + double buffer
+- [x] Flush DMA bất đồng bộ + double buffer
 - [x] Wi-Fi, giờ NTP, lưu cài đặt (NVS) qua framework services
 - [x] Chọn múi giờ trong Settings
-- [x] App cài thêm từ thẻ SD (runtime Lua + gach SDK v2)
-- [ ] Kho ứng dụng: tải `.gapp` qua Wi-Fi về `/install` + danh mục từ server
-- [ ] Board thứ hai (ESP32-S3 + ST7789/GT911) để chứng minh tính port
+- [x] App cài thêm từ thẻ SD (runtime Lua + gach SDK, hiện v9)
+- [x] Kho ứng dụng: tải `.gapp` qua Wi-Fi về `/install` + danh mục từ server (Gach Store, GitHub Pages)
