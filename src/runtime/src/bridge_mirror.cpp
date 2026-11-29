@@ -125,6 +125,10 @@ void wait_flush_idle(uint32_t timeout_ms)
 /** @brief Nén và gửi ảnh hiện tại; cập nhật thống kê. */
 void capture_once(uint32_t period_ms)
 {
+    if (bridge_max_data() < MIN_MAX_DATA) { // Phiên đã chuyển sang cổng chậm (UART): không đẩy hình qua đó.
+        s_is_on = false;
+        return;
+    }
     hal::ScanoutView view{};
     if (!common::is_ok(s_p_devices->p_display->scanout(view))) {
         s_is_on = false;
@@ -265,6 +269,7 @@ bool bridge_mirror_command(uint8_t id, size_t argc, char* const p_args[], const 
 void bridge_mirror_stop()
 {
     s_is_on = false;
+    bridge_input_release(); // Trang mirror đóng giữa lúc kéo: không để chạm giả kẹt (cảm ứng thật bị khóa).
 }
 
 } // namespace runtime

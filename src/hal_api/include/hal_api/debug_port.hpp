@@ -34,6 +34,12 @@ public:
      */
     virtual common::Status write(const uint8_t* p_data, size_t len) = 0;
 
+    /**
+     * @brief Ghi nguyên khối nếu cổng nhận ngay được, không chờ (log: thà bỏ một dòng còn hơn làm chậm task gọi).
+     * @return ERR_FULL nếu bộ đệm không đủ chỗ (không ghi byte nào). Mặc định = write().
+     */
+    virtual common::Status write_nowait(const uint8_t* p_data, size_t len) { return write(p_data, len); }
+
     /** @return Dữ liệu tối đa (byte) mỗi khung của debug bridge trên cổng này (cổng chậm giữ khung nhỏ). */
     virtual size_t max_data() const { return DEFAULT_MAX_DATA; }
 

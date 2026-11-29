@@ -43,6 +43,7 @@ import socketserver
 import struct
 import subprocess
 import queue
+import random
 import re
 import select
 import sys
@@ -215,7 +216,7 @@ class Link:
         self.show_raw = show_raw
         self._log_sink = None                # callable(str) khi đang logcat
         self.video_sink = None               # callable(id, data) khi đang mirror
-        self.next_id = 1
+        self.next_id = random.randrange(1, 256)  # Tiến trình khác nhau ít trùng id (khung trễ của client cũ).
         self.mtu = MAX_DATA
         self.alive = True
         self.write_lock = threading.Lock()
@@ -430,19 +431,58 @@ def parse_hello(text: str) -> tuple[int, str, int]:
 # ============================================================================
 # gach server: một tiến trình giữ cổng, ghép nhiều client (như adb server)
 # ============================================================================
+CLIENT_DROP_BYTES = 512 * 1024        # Client chậm: bỏ LOG/VIDEO khi hàng đợi vượt mức này.
+CLIENT_MAX_BYTES = 16 * 1024 * 1024   # Vượt cả với khung bắt buộc (RESP/DATA): client treo -> ngắt.
+
+
 class _Client:
+    """Một client TCP: hàng đợi gửi riêng + luồng ghi, để client chậm không chặn luồng đọc board."""
+
     def __init__(self, sock: socket.socket):
         self.sock = sock
-        self.lock = threading.Lock()
+        self.cond = threading.Condition()
+        self.pending: list[bytes] = []
+        self.pending_bytes = 0
+        self.alive = True
         self.wants_log = False
         self.wants_video = False
+        threading.Thread(target=self._writer, daemon=True).start()
 
-    def send_raw(self, data: bytes) -> None:
-        with self.lock:
+    def send_raw(self, data: bytes, droppable: bool = False) -> None:
+        with self.cond:
+            if not self.alive:
+                return
+            if droppable and self.pending_bytes > CLIENT_DROP_BYTES:
+                return
+            if self.pending_bytes > CLIENT_MAX_BYTES:
+                self.close()
+                return
+            self.pending.append(data)
+            self.pending_bytes += len(data)
+            self.cond.notify()
+
+    def close(self) -> None:
+        with self.cond:
+            self.alive = False
+            self.cond.notify()
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _writer(self) -> None:
+        while True:
+            with self.cond:
+                while self.alive and not self.pending:
+                    self.cond.wait()
+                if not self.alive:
+                    return
+                batch, self.pending, self.pending_bytes = self.pending, [], 0
             try:
-                self.sock.sendall(data)
+                self.sock.sendall(b"".join(batch))
             except OSError:
-                pass
+                self.close()
+                return
 
 
 class Server:
@@ -454,8 +494,10 @@ class Server:
     - PING board mỗi giây khi có client; HELLO được lưu lại và trả ngay cho client.
     """
 
-    def __init__(self, port_resolver, listen: tuple[str, int] = SERVER_ADDRESS):
+    def __init__(self, port_resolver, listen: tuple[str, int] = SERVER_ADDRESS, prefer=None):
         self.port_resolver = port_resolver
+        self.prefer = prefer                 # callable -> cổng nên dùng (tự tìm): đổi sang nếu khác cổng đang giữ.
+        self.last_prefer_check = 0.0
         self.port: SerialPort | None = None
         self.port_lock = threading.Lock()
         self.clients: list[_Client] = []
@@ -540,6 +582,7 @@ class Server:
                 self._lose_port()
                 splitter = FrameSplitter()
                 continue
+            self._check_preferred_port()
             for chunk in splitter.feed(data):
                 self._route(chunk)
 
@@ -549,23 +592,36 @@ class Server:
                 self._write_board(encode_frame(TYPE_PING, 0))
             time.sleep(PING_PERIOD_S)
 
-    def _broadcast(self, raw: bytes, accept) -> None:
+    def _broadcast(self, raw: bytes, accept, droppable: bool = False) -> None:
         with self.clients_lock:
             targets = [c for c in self.clients if accept(c)]
         for client in targets:
-            client.send_raw(raw)
+            client.send_raw(raw, droppable)
+
+    def _check_preferred_port(self) -> None:
+        """Đang dùng cổng dự phòng (UART) mà cổng ưu tiên (USB HS) xuất hiện lại -> chuyển sang."""
+        now = time.monotonic()
+        if self.prefer is None or self.port is None or now - self.last_prefer_check < REOPEN_PERIOD_S:
+            return
+        self.last_prefer_check = now
+        try:
+            wanted = self.prefer()
+        except (OSError, SystemExit):
+            return
+        if wanted and wanted != self.port.path and os.path.exists(wanted):
+            self._lose_port()
 
     def _route(self, chunk: bytes) -> None:
         frame = decode_frame(chunk)
         if frame is None:  # Chữ thô (bootloader, panic) -> như log.
-            self._broadcast(encode_frame(TYPE_LOG, 0, chunk), lambda c: c.wants_log)
+            self._broadcast(encode_frame(TYPE_LOG, 0, chunk), lambda c: c.wants_log, droppable=True)
             return
         ftype, _, data = frame
         raw = b"\x00" + chunk + b"\x00"
         if ftype == TYPE_LOG:
-            self._broadcast(raw, lambda c: c.wants_log)
+            self._broadcast(raw, lambda c: c.wants_log, droppable=True)
         elif ftype == TYPE_VIDEO:
-            self._broadcast(raw, lambda c: c.wants_video)
+            self._broadcast(raw, lambda c: c.wants_video, droppable=True)
         elif ftype == TYPE_HELLO:
             self.hello = data
             with self.clients_lock:
@@ -617,7 +673,22 @@ class Server:
             with self.clients_lock:
                 self.clients.remove(client)
                 self.hello_waiters = [(c, i) for c, i in self.hello_waiters if c is not client]
+                last_viewer = client.wants_video and not any(c.wants_video for c in self.clients)
+            client.close()
             self._release(client)
+            if last_viewer:
+                self._stop_mirror()
+
+    def _stop_mirror(self) -> None:
+        """Trang mirror cuối cùng biến mất (kể cả bị kill): dừng phát hình, board thả chạm giả."""
+        internal = _Client.__new__(_Client)          # Chủ kênh lệnh nội bộ: bỏ qua mọi trả lời của board.
+        internal.send_raw = lambda data, droppable=False: None
+        self._acquire(internal)
+        try:
+            self._write_board(encode_frame(TYPE_CMD, 0, b"mirror stop"))
+            time.sleep(0.1)                          # RESP của lệnh rơi vào chủ nội bộ, không lạc sang client khác.
+        finally:
+            self._release(internal)
 
     def _on_client_frame(self, client: _Client, chunk: bytes, frame: tuple[int, int, bytes]) -> None:
         ftype, fid, data = frame
@@ -693,7 +764,7 @@ def ensure_server(port: str | None, address: tuple[str, int] = SERVER_ADDRESS) -
 
 def run_server(port: str | None) -> int:
     try:
-        server = Server(lambda: find_port(port))
+        server = Server(lambda: find_port(port), prefer=None if port else (lambda: find_port(None)))
     except OSError as err:
         print(f"gach: server: cannot listen on {SERVER_ADDRESS[0]}:{SERVER_ADDRESS[1]}: {err}", file=sys.stderr)
         return 1

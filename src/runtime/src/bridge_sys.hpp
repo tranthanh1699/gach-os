@@ -74,6 +74,9 @@ void bridge_mirror_stop();
 /** @brief Việc định kỳ của lệnh input (trả quyền cảm ứng thật sau `input up`). Gọi mỗi vòng của task bridge. */
 void bridge_input_poll();
 
+/** @brief Thả chạm giả ngay và trả quyền cho cảm ứng thật (mirror dừng / mất phiên). */
+void bridge_input_release();
+
 /** @brief Gửi một dòng kết quả (khung TEXT) của lệnh id. */
 void bridge_text(uint8_t id, const char* p_text);
 

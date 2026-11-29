@@ -62,6 +62,8 @@ constexpr uint8_t BYTE_SHIFT = 8U;
 constexpr uint32_t READ_TIMEOUT_MS = 50U;
 constexpr uint32_t SESSION_TIMEOUT_MS = 5000U;        /**< Tool gửi PING mỗi ~1 s khi đang kết nối. */
 constexpr uint32_t PULL_ACK_TIMEOUT_MS = 2000U;
+constexpr uint32_t LOG_RETRY_COUNT = 3U;              /**< Log gặp FIFO đầy: số lần thử lại (mỗi lần 1 ms). */
+constexpr uint32_t LOG_RETRY_DELAY_MS = 1U;
 constexpr uint32_t LOG_LOCK_TIMEOUT_MS = 20U;         /**< Không chờ lâu trong đường log (có thể gọi lồng). */
 constexpr uint32_t REBOOT_DELAY_MS = 200U;            /**< Cho RESP kịp ra dây trước khi khởi động lại. */
 constexpr uint32_t TASK_STACK_BYTES = 6U * 1024U;
@@ -150,7 +152,18 @@ bool send_frame(uint8_t type, uint8_t id, const uint8_t* p_data, size_t len, uin
     bool is_ok = false;
     if (encoded > 0U) {
         s_tx_frame[encoded + 1U] = FRAME_DELIMITER;
-        is_ok = common::is_ok(s_p_port->write(s_tx_frame, encoded + 2U));
+        // Log: không chờ cổng (máy tính đọc chậm / vừa rút cáp) – thà bỏ một dòng còn hơn làm chậm task đang log.
+        if (type == TYPE_LOG) {
+            // FIFO đang đầy hình (mirror): thử lại vài lần, tối đa ~LOG_RETRY_COUNT ms.
+            for (uint32_t attempt = 0U; !is_ok && (attempt <= LOG_RETRY_COUNT); ++attempt) {
+                is_ok = common::is_ok(s_p_port->write_nowait(s_tx_frame, encoded + 2U));
+                if (!is_ok && (attempt < LOG_RETRY_COUNT)) {
+                    osal::delay_ms(LOG_RETRY_DELAY_MS);
+                }
+            }
+        } else {
+            is_ok = common::is_ok(s_p_port->write(s_tx_frame, encoded + 2U));
+        }
     }
     s_is_tx_busy = false;
     tx_mutex().unlock();
@@ -502,14 +515,33 @@ void on_push_data(const Frame& frame)
 
 bool read_frame(Frame& frame, uint32_t timeout_ms); // Dùng trong pull (chờ ACK).
 
-/** @brief Chờ ACK của máy tính cho đoạn id (dừng-và-chờ). */
+/** @brief Lệnh đến giữa lúc đang chờ ACK (máy tính cũ đã bỏ giao dịch): giữ lại cho vòng lặp chính chạy. */
+struct StashedCommand {
+    bool is_set;
+    uint8_t id;
+    size_t len;
+    uint8_t data[CMD_LINE_MAX];
+};
+StashedCommand s_stash{};
+
+/** @brief Chờ ACK của máy tính cho đoạn id (dừng-và-chờ). Có lệnh mới đến -> hủy truyền, giữ lệnh lại. */
 bool wait_ack(uint8_t id, uint32_t timeout_ms)
 {
     Frame ack{};
     const uint32_t start = osal::tick_ms();
     while ((osal::tick_ms() - start) < timeout_ms) {
-        if (read_frame(ack, READ_TIMEOUT_MS) && (ack.type == TYPE_ACK_IN) && (ack.id == id)) {
+        if (!read_frame(ack, READ_TIMEOUT_MS)) {
+            continue;
+        }
+        if ((ack.type == TYPE_ACK_IN) && (ack.id == id)) {
             return true;
+        }
+        if ((ack.type == TYPE_CMD) && (ack.len <= CMD_LINE_MAX)) {
+            s_stash.is_set = true;
+            s_stash.id = ack.id;
+            s_stash.len = ack.len;
+            (void)std::memcpy(s_stash.data, ack.p_data, ack.len);
+            return false;
         }
     }
     return false;
@@ -909,11 +941,21 @@ bool take_frame(RxState& rx, Frame& frame)
     return false;
 }
 
+/** @brief Hết phiên (máy tính ngắt / đổi cổng): dừng mọi việc đang làm cho máy tính cũ. */
+void end_session_work()
+{
+    close_push();
+    bridge_mirror_stop(); // Cũng trả quyền cảm ứng thật nếu đang chạm giả.
+}
+
 /** @brief Khung hợp lệ đầu tiên từ một cổng: phiên (và mọi khung gửi đi) chuyển sang cổng đó. */
 void claim_session(hal::IDebugPort* p_port)
 {
     s_last_rx_ms = osal::tick_ms();
     const bool is_new = !s_is_session || (p_port != s_p_port);
+    if (s_is_session && (p_port != s_p_port)) {
+        end_session_work(); // Đổi cổng (VD rút USB, máy tính chuyển sang UART): mirror không chạy trên cổng chậm.
+    }
     if (is_new) {
         osal::LockGuard guard(tx_mutex()); // Không đổi cổng giữa lúc một khung đang ghi.
         s_p_port = p_port;
@@ -965,11 +1007,16 @@ void bridge_task(void* p_arg)
     for (;;) {
         Frame frame{};
         bridge_input_poll();
+        if (s_stash.is_set) { // Lệnh đến giữa một lần truyền bị hủy: chạy ngay.
+            s_stash.is_set = false;
+            on_command(Frame{TYPE_CMD, s_stash.id, s_stash.data, s_stash.len});
+            continue;
+        }
         if (!read_frame(frame, READ_TIMEOUT_MS)) {
-            if (s_is_session && ((osal::tick_ms() - s_last_rx_ms) > SESSION_TIMEOUT_MS)) {
-                s_is_session = false; // Máy tính đã ngắt: log về dạng chữ thô.
-                close_push();
-                bridge_mirror_stop();
+            const bool is_timeout = (osal::tick_ms() - s_last_rx_ms) > SESSION_TIMEOUT_MS;
+            if (s_is_session && (is_timeout || !s_p_port->is_connected())) {
+                s_is_session = false; // Máy tính đã ngắt / rút cáp: log về dạng chữ thô.
+                end_session_work();
             }
             continue;
         }

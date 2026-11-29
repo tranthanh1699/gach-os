@@ -42,8 +42,10 @@ const statusEl = document.getElementById("status");
 let frames = 0, bytes = 0, lastStat = performance.now();
 let recorder = null, chunks = [];
 
+// Gửi tuần tự (chuỗi promise): `up` không bao giờ tới board trước `move` cuối cùng -> chạm giả không bị kẹt.
+let sendChain = Promise.resolve();
 function send(line) {
-  fetch("/input", { method: "POST", body: line }).catch(() => {});
+  sendChain = sendChain.then(() => fetch("/input", { method: "POST", body: line })).catch(() => {});
 }
 
 function drawRotated(img, rot) {

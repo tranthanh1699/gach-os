@@ -111,4 +111,10 @@ void bridge_input_poll()
     }
 }
 
+void bridge_input_release()
+{
+    s_release_deadline_ms = 0U;
+    fw::input_inject(false, 0, 0, false);
+}
+
 } // namespace runtime

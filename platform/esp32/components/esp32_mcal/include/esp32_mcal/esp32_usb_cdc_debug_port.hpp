@@ -24,6 +24,7 @@ public:
     common::Status init() override;
     size_t read(uint8_t* p_buf, size_t len, uint32_t timeout_ms) override;
     common::Status write(const uint8_t* p_data, size_t len) override;
+    common::Status write_nowait(const uint8_t* p_data, size_t len) override;
     size_t max_data() const override { return USB_MAX_DATA; }
     bool is_connected() const override;
 

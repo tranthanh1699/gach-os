@@ -162,9 +162,13 @@ class FakeBoard:
             threading.Thread(target=self._logger, args=(log_period,), daemon=True).start()
 
     def _send(self, ftype: int, fid: int, data: bytes = b"") -> None:
+        frame = memoryview(gach.encode_frame(ftype, fid, data))
         with self.lock:
-            if self.alive:
-                os.write(self.master, gach.encode_frame(ftype, fid, data))
+            while self.alive and frame:
+                _, writable, _ = select.select([], [self.master], [], 0.2)
+                if not writable:
+                    return                               # Máy tính không đọc: board thật cũng bỏ (ghi có hạn).
+                frame = frame[os.write(self.master, frame):]
 
     def _logger(self, period: float) -> None:
         count = 0
@@ -204,8 +208,8 @@ class FakeBoard:
                     self.handle(*frame)
 
     def close(self) -> None:
+        self.alive = False                               # Luồng gửi đang chờ thấy ngay và thoát.
         with self.lock:
-            self.alive = False
             os.close(self.master)
             os.close(self.slave)
 
@@ -296,12 +300,75 @@ class ServerTest(ServerTestBase):
         self.assertEqual(images, [(8, 8, 90, b"jpegdata" * 1000)])
         self.assertEqual(leaked, [])
 
+    def test_slow_client_does_not_block_others(self):
+        import socket
+        lazy = socket.create_connection(self.server.address)       # đăng ký log + hình rồi không bao giờ đọc
+        lazy.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        lazy.sendall(gach.encode_frame(gach.TYPE_HOST_SUB_LOG, 0) + gach.encode_frame(gach.TYPE_HOST_SUB_VIDEO, 0))
+        time.sleep(0.2)
+        blob = bytes(range(256)) * 15
+        flood = threading.Thread(target=lambda: [self.fake_board._send(gach.TYPE_VIDEO, 1, blob) for _ in range(3000)],
+                                 daemon=True)                       # ~11 MB hình dồn vào client không đọc
+        flood.start()
+        time.sleep(1.0)
+        start = time.monotonic()
+        ok, msg = self.client().command("info", timeout=5.0)
+        self.assertTrue(ok, msg)
+        self.assertLess(time.monotonic() - start, 2.0)
+        lazy.close()
+
+    def test_last_video_client_gone_stops_mirror(self):
+        viewer = self.client()
+        viewer.subscribe_video()
+        time.sleep(0.2)
+        viewer.close()                                              # VD gach mirror bị kill -9
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not self._got_cmd(b"mirror stop"):
+            time.sleep(0.05)
+        self.assertTrue(self._got_cmd(b"mirror stop"))
+
+    def test_mirror_not_stopped_while_another_viewer_remains(self):
+        a, b = self.client(), self.client()
+        a.subscribe_video()
+        b.subscribe_video()
+        time.sleep(0.2)
+        a.close()
+        time.sleep(0.5)
+        self.assertFalse(self._got_cmd(b"mirror stop"))
+
+    def _got_cmd(self, line: bytes) -> bool:
+        return any(t == gach.TYPE_CMD and d == line for t, _, d in self.fake_board.received)
+
     def test_hello_cached_by_server(self):
         self.client()
         before = self.fake_board.received_types.count(gach.TYPE_PING)
         hello = self.client().connect()
         self.assertTrue(hello.startswith("gach-bridge"))
         self.assertLessEqual(self.fake_board.received_types.count(gach.TYPE_PING) - before, 1)
+
+
+class PortSwitchTest(unittest.TestCase):
+    def test_server_moves_back_to_usb_when_it_reappears(self):
+        uart, usb = FakeBoard(log_period=0), FakeBoard(log_period=0)
+        usb.handle_hello = True
+        current = {"path": uart.path}
+        server = gach.Server(lambda: current["path"], ("127.0.0.1", 0), prefer=lambda: current["path"])
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            link = gach.Link(gach.TcpPort(server.address))
+            link.connect()
+            self.assertTrue(link.command("on-uart")[0])
+            current["path"] = usb.path                              # cổng USB HS cắm lại
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not any(f[0] == gach.TYPE_CMD for f in usb.received):
+                link.command("probe", timeout=1.0)
+                time.sleep(0.2)
+            self.assertTrue(any(f[0] == gach.TYPE_CMD for f in usb.received))
+            link.close()
+        finally:
+            server.shutdown()
+            uart.close()
+            usb.close()
 
 
 class ProtocolV2Test(ServerTestBase):
