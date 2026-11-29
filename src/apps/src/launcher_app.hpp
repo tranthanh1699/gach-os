@@ -26,6 +26,7 @@ public:
     static constexpr size_t MAX_PAGES = (fw::config::MAX_APPS + MIN_TILES_PER_PAGE - 1U) / MIN_TILES_PER_PAGE;
     static constexpr size_t MAX_GRID_COLUMNS = 8U; /**< Màn rất rộng: giữ khoảng thở giữa icon thay vì nhồi cột. */
     static constexpr size_t MAX_GRID_ROWS = 4U;
+    static constexpr size_t DOCK_MAX = 6U; /**< App ghim ở dock (đáy home, mọi trang). */
 
     LauncherApp();
     void on_create(lv_obj_t* p_root) override;
@@ -41,6 +42,16 @@ private:
     void update_indicator();
     void refresh_if_changed();
     void create_tile(lv_obj_t* p_parent, fw::App& target, size_t slot);
+    // ---- Dock: app hay dùng ghim ở đáy mọi trang (không lặp lại trên lưới) ----
+    void load_dock();
+    void save_dock();
+    void build_dock();
+    void add_pin_badge(lv_obj_t* p_tile, fw::App& target, bool is_pinned);
+    void set_pinned(fw::App& target, bool is_pinned);
+    static void on_pin_clicked(lv_event_t* p_event);
+    static void on_dock_event(lv_event_t* p_event);
+    static void rebuild_all(void* p_arg);
+    static void rebuild_dock(void* p_arg);
 
     // ---- Chế độ sửa (giữ lâu icon): rung, xóa (×), kéo thả sắp xếp ----
     void enter_edit();
@@ -68,6 +79,9 @@ private:
 
     lv_obj_t* m_p_tileview;
     lv_obj_t* m_p_indicator;
+    lv_obj_t* m_p_dock;
+    fw::App* m_dock[DOCK_MAX];
+    size_t m_dock_count;
     lv_obj_t* m_pages[MAX_PAGES];
     fw::App* m_visible[fw::config::MAX_APPS];
     size_t m_visible_count;

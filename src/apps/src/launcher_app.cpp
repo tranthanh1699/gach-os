@@ -48,6 +48,19 @@ constexpr int32_t DONE_PAD_X = 18;            /**< dp */
 constexpr int32_t DONE_HEIGHT = 34;           /**< dp */
 constexpr int32_t DONE_MARGIN = 8;            /**< dp */
 constexpr uint32_t DONE_COLOR = 0x0A84FFU;
+
+// ---- Dock (kiểu Android: icon không tên trên nền bo tròn, đáy mọi trang) ----
+constexpr const char* DOCK_KEY = "home_dock";            /**< NVS: id app ghim ở dock, cách nhau ','. */
+constexpr const char* DOCK_DEFAULT = "settings,store,files"; /**< Lần đầu (chưa từng sửa dock). */
+constexpr size_t DOCK_BUF_LEN = 256U;
+constexpr int32_t DOCK_PAD = 10;          /**< dp */
+constexpr int32_t DOCK_GAP = 22;          /**< dp, giữa các icon */
+constexpr int32_t DOCK_RADIUS = 24;       /**< dp */
+constexpr int32_t DOCK_MARGIN_BOTTOM = 6; /**< dp */
+constexpr uint32_t DOCK_BG = 0x21262DU;
+constexpr uint32_t PIN_COLOR = 0x238636U;   /**< Huy hiệu "+" (ghim vào dock). */
+constexpr uint32_t UNPIN_COLOR = 0x48484AU; /**< Huy hiệu "−" (bỏ khỏi dock). */
+char s_dock_ids[DOCK_BUF_LEN];
 char s_order[ORDER_BUF_LEN];
 
 void jiggle_cb(void* p_var, int32_t value)
@@ -108,7 +121,8 @@ size_t page_of(lv_obj_t* p_page)
 } // namespace
 
 LauncherApp::LauncherApp()
-    : fw::App(INFO), m_p_tileview(nullptr), m_p_indicator(nullptr), m_pages{}, m_visible{}, m_visible_count(0U),
+    : fw::App(INFO), m_p_tileview(nullptr), m_p_indicator(nullptr), m_p_dock(nullptr), m_dock{}, m_dock_count(0U),
+      m_pages{}, m_visible{}, m_visible_count(0U),
       m_tiles_per_page(MIN_TILES_PER_PAGE), m_columns(1U), m_rows(1U), m_col_dsc{}, m_row_dsc{}, m_page_count(0U), m_active_page(0U), m_p_timer(nullptr),
       m_built_generation(0U), m_is_paused(false), m_is_editing(false), m_p_done(nullptr), m_p_drag(nullptr),
       m_p_dialog(nullptr), m_press_point{0, 0}, m_drag_offset{0, 0}, m_drag_from(0U), m_p_delete(nullptr)
@@ -119,6 +133,8 @@ void LauncherApp::on_create(lv_obj_t* p_root)
 {
     init_styles();
     lv_obj_set_flex_flow(p_root, LV_FLEX_FLOW_COLUMN);
+    // Con căn giữa theo chiều ngang: tileview / chấm trang rộng 100%, dock rộng theo nội dung nằm giữa.
+    lv_obj_set_flex_align(p_root, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scrollable(p_root, false);
 
     m_p_tileview = lv_tileview_create(p_root);
@@ -137,6 +153,20 @@ void LauncherApp::on_create(lv_obj_t* p_root)
     lv_obj_set_flex_align(m_p_indicator, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(m_p_indicator, fw::theme::px(DOT_GAP), 0);
     lv_obj_set_clickable(m_p_indicator, false);
+
+    // Dock: hàng giữa màn hình, rộng theo số icon.
+    m_p_dock = lv_obj_create(p_root);
+    lv_obj_remove_style_all(m_p_dock);
+    lv_obj_set_size(m_p_dock, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(m_p_dock, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(m_p_dock, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_all(m_p_dock, fw::theme::px(DOCK_PAD), 0);
+    lv_obj_set_style_pad_column(m_p_dock, fw::theme::px(DOCK_GAP), 0);
+    lv_obj_set_style_radius(m_p_dock, fw::theme::px(DOCK_RADIUS), 0);
+    lv_obj_set_style_bg_color(m_p_dock, lv_color_hex(DOCK_BG), 0);
+    lv_obj_set_style_bg_opa(m_p_dock, LV_OPA_80, 0);
+    lv_obj_set_style_margin_bottom(m_p_dock, fw::theme::px(DOCK_MARGIN_BOTTOM), 0);
+    lv_obj_set_scrollable(m_p_dock, false);
 
     // Nút "Done" của chế độ sửa: nổi ở góc trên phải, ẩn khi không sửa.
     m_p_done = lv_obj_create(p_root);
@@ -225,7 +255,9 @@ void LauncherApp::build_pages()
         }
     }
     m_built_generation = apps.registry_generation();
+    load_dock(); // Tách app đã ghim khỏi m_visible (dock không lặp lại trên lưới).
     apply_saved_order();
+    build_dock();
 
     lv_obj_clean(m_p_tileview);
     m_tiles_per_page = compute_tiles_per_page();
@@ -470,6 +502,9 @@ void LauncherApp::decorate(lv_obj_t* p_tile, fw::App& target)
     lv_anim_set_reverse_duration(&anim, JIGGLE_MS);
     lv_anim_set_repeat_count(&anim, LV_ANIM_REPEAT_INFINITE);
     (void)lv_anim_start(&anim);
+    if (m_dock_count < DOCK_MAX) {
+        add_pin_badge(p_tile, target, false);
+    }
 
     runtime::PackageDetails details{};
     if (!runtime::package_details(target.info().p_id, details)) {
@@ -506,6 +541,8 @@ void LauncherApp::enter_edit()
     lv_obj_set_scrollable(m_p_tileview, false); // Kéo icon không lật trang.
     lv_obj_set_hidden(m_p_done, false);
     lv_obj_move_foreground(m_p_done);
+    // Chỉ dựng lại dock (huy hiệu "−"): icon lưới được trang trí tại chỗ vì ngón tay có thể vẫn đang giữ để kéo.
+    (void)lv_async_call(&LauncherApp::rebuild_dock, this);
     // Trang mở sẵn: thêm rung + × tại chỗ (không dựng lại: ngón tay vẫn đang giữ icon vừa nhấn).
     lv_obj_t* const p_page = m_pages[m_active_page];
     const uint32_t count = lv_obj_get_child_count(p_page);
@@ -529,6 +566,7 @@ void LauncherApp::exit_edit()
     lv_obj_set_scrollable(m_p_tileview, true);
     lv_obj_set_hidden(m_p_done, true);
     (void)lv_async_call(&LauncherApp::rebuild_active, this); // Dựng lại icon sạch (bỏ rung, ×).
+    build_dock();
 }
 
 void LauncherApp::rebuild_active(void* p_arg)
@@ -704,6 +742,167 @@ void LauncherApp::on_delete_confirm(lv_event_t* p_event)
 void LauncherApp::on_dialog_cancel(lv_event_t* p_event)
 {
     static_cast<LauncherApp*>(lv_event_get_user_data(p_event))->close_dialog();
+}
+
+// ============================================================================
+// Dock
+// ============================================================================
+void LauncherApp::load_dock()
+{
+    m_dock_count = 0U;
+    if (!common::is_ok(context().services.load_setting(DOCK_KEY, s_dock_ids, sizeof(s_dock_ids)))) {
+        (void)common::copy_string(s_dock_ids, sizeof(s_dock_ids), DOCK_DEFAULT); // Chưa từng sửa dock.
+    }
+    char* p_save = nullptr;
+    for (char* p_id = strtok_r(s_dock_ids, ",", &p_save); (p_id != nullptr) && (m_dock_count < DOCK_MAX);
+         p_id = strtok_r(nullptr, ",", &p_save)) {
+        for (size_t index = 0U; index < m_visible_count; ++index) {
+            if (std::strcmp(m_visible[index]->info().p_id, p_id) != 0) {
+                continue;
+            }
+            m_dock[m_dock_count++] = m_visible[index];
+            for (size_t shift = index; (shift + 1U) < m_visible_count; ++shift) {
+                m_visible[shift] = m_visible[shift + 1U];
+            }
+            m_visible_count--;
+            break;
+        }
+    }
+}
+
+void LauncherApp::save_dock()
+{
+    size_t used = 0U;
+    s_dock_ids[0] = '\0';
+    for (size_t index = 0U; index < m_dock_count; ++index) {
+        const int written = std::snprintf(&s_dock_ids[used], sizeof(s_dock_ids) - used, "%s%s",
+                                          (index == 0U) ? "" : ",", m_dock[index]->info().p_id);
+        if ((written < 0) || (static_cast<size_t>(written) >= (sizeof(s_dock_ids) - used))) {
+            s_dock_ids[used] = '\0';
+            break;
+        }
+        used += static_cast<size_t>(written);
+    }
+    (void)context().services.save_setting(DOCK_KEY, s_dock_ids); // "" = người dùng bỏ hết (khác "chưa từng sửa").
+}
+
+void LauncherApp::build_dock()
+{
+    lv_obj_clean(m_p_dock);
+    lv_obj_set_hidden(m_p_dock, m_dock_count == 0U);
+    for (size_t index = 0U; index < m_dock_count; ++index) {
+        fw::App& target = *m_dock[index];
+        lv_obj_t* const p_tile = lv_obj_create(m_p_dock);
+        lv_obj_remove_style_all(p_tile);
+        lv_obj_set_size(p_tile, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_add_style(p_tile, &s_style_tile_pressed, LV_STATE_PRESSED);
+        lv_obj_set_clickable(p_tile, true);
+        lv_obj_set_user_data(p_tile, &target);
+        lv_obj_add_event_cb(p_tile, &LauncherApp::on_dock_event, LV_EVENT_ALL, this);
+        lv_obj_t* const p_icon = lv_obj_create(p_tile);
+        lv_obj_remove_style_all(p_icon);
+        lv_obj_add_style(p_icon, &s_style_icon, 0);
+        lv_obj_set_style_bg_color(p_icon, lv_color_hex(target.info().color_hex), 0);
+        lv_obj_set_clickable(p_icon, false);
+        lv_obj_t* const p_symbol = lv_label_create(p_icon);
+        lv_obj_remove_style_all(p_symbol);
+        lv_obj_add_style(p_symbol, &s_style_symbol, 0);
+        lv_label_set_text_static(p_symbol, target.info().p_icon);
+        if (m_is_editing) {
+            add_pin_badge(p_tile, target, true);
+        }
+    }
+}
+
+void LauncherApp::add_pin_badge(lv_obj_t* p_tile, fw::App& target, bool is_pinned)
+{
+    lv_obj_t* const p_badge = lv_obj_create(p_tile);
+    lv_obj_remove_style_all(p_badge);
+    lv_obj_set_floating(p_badge, true);
+    const int32_t size = fw::theme::px(BADGE_SIZE);
+    lv_obj_set_size(p_badge, size, size);
+    lv_obj_align(p_badge, LV_ALIGN_TOP_RIGHT, is_pinned ? (size / 3) : -fw::theme::px(BADGE_X), -(is_pinned ? size / 3 : 0));
+    lv_obj_set_style_radius(p_badge, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(p_badge, lv_color_hex(is_pinned ? UNPIN_COLOR : PIN_COLOR), 0);
+    lv_obj_set_style_bg_opa(p_badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(p_badge, fw::theme::px(1), 0);
+    lv_obj_set_style_border_color(p_badge, lv_color_black(), 0);
+    lv_obj_set_clickable(p_badge, true);
+    lv_obj_set_ext_click_area(p_badge, size / 2);
+    lv_obj_set_user_data(p_badge, &target);
+    lv_obj_add_event_cb(p_badge, &LauncherApp::on_pin_clicked, LV_EVENT_CLICKED, this);
+    lv_obj_t* const p_text = lv_label_create(p_badge);
+    lv_label_set_text_static(p_text, is_pinned ? LV_SYMBOL_MINUS : LV_SYMBOL_PLUS);
+    lv_obj_set_style_text_font(p_text, fw::theme::font_small(), 0);
+    lv_obj_set_style_text_color(p_text, lv_color_white(), 0);
+    lv_obj_center(p_text);
+}
+
+void LauncherApp::set_pinned(fw::App& target, bool is_pinned)
+{
+    if (is_pinned) {
+        if (m_dock_count >= DOCK_MAX) {
+            return;
+        }
+        m_dock[m_dock_count++] = &target;
+    } else {
+        size_t found = m_dock_count;
+        for (size_t index = 0U; index < m_dock_count; ++index) {
+            found = (m_dock[index] == &target) ? index : found;
+        }
+        if (found == m_dock_count) {
+            return;
+        }
+        for (size_t index = found; (index + 1U) < m_dock_count; ++index) {
+            m_dock[index] = m_dock[index + 1U];
+        }
+        m_dock_count--;
+    }
+    save_dock();
+    (void)lv_async_call(&LauncherApp::rebuild_all, this); // Lưới + dock đổi; không xóa icon trong sự kiện của nó.
+}
+
+void LauncherApp::on_pin_clicked(lv_event_t* p_event)
+{
+    auto* const p_self = static_cast<LauncherApp*>(lv_event_get_user_data(p_event));
+    lv_obj_t* const p_badge = lv_event_get_current_target_obj(p_event);
+    auto* const p_app = static_cast<fw::App*>(lv_obj_get_user_data(p_badge));
+    const bool is_in_dock = (lv_obj_get_parent(lv_obj_get_parent(p_badge)) == p_self->m_p_dock);
+    if (p_app != nullptr) {
+        p_self->set_pinned(*p_app, !is_in_dock);
+    }
+}
+
+void LauncherApp::on_dock_event(lv_event_t* p_event)
+{
+    auto* const p_self = static_cast<LauncherApp*>(lv_event_get_user_data(p_event));
+    const lv_event_code_t code = lv_event_get_code(p_event);
+    if (code == LV_EVENT_LONG_PRESSED) {
+        p_self->enter_edit();
+    } else if ((code == LV_EVENT_CLICKED) && !p_self->m_is_editing) {
+        auto* const p_app = static_cast<fw::App*>(lv_obj_get_user_data(lv_event_get_current_target_obj(p_event)));
+        if (p_app != nullptr) {
+            (void)p_self->context().apps.launch(p_app->info().p_id);
+        }
+    } else {
+        // Sự kiện khác: không xử lý.
+    }
+}
+
+void LauncherApp::rebuild_dock(void* p_arg)
+{
+    auto* const p_self = static_cast<LauncherApp*>(p_arg);
+    if (!p_self->m_is_paused) {
+        p_self->build_dock();
+    }
+}
+
+void LauncherApp::rebuild_all(void* p_arg)
+{
+    auto* const p_self = static_cast<LauncherApp*>(p_arg);
+    if (!p_self->m_is_paused) {
+        p_self->build_pages(); // Đang sửa: create_tile / build_dock tự gắn rung + huy hiệu.
+    }
 }
 
 } // namespace apps
