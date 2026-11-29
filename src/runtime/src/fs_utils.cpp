@@ -13,54 +13,18 @@ namespace runtime {
 
 namespace {
 
-constexpr uint8_t MAX_TREE_DEPTH = 4U;
-constexpr size_t REMOVE_BATCH = 8U;
-
-struct RemoveBatch {
-    hal::DirEntry entries[REMOVE_BATCH];
-    size_t count;
+/** @brief Lấy mục đầu tiên của một thư mục (dừng liệt kê ngay). */
+struct FirstEntry {
+    hal::DirEntry entry;
+    bool is_found;
 };
 
-bool collect_entry(const hal::DirEntry& entry, void* p_ctx)
+bool take_first(const hal::DirEntry& entry, void* p_ctx)
 {
-    auto* const p_batch = static_cast<RemoveBatch*>(p_ctx);
-    p_batch->entries[p_batch->count++] = entry;
-    return p_batch->count < REMOVE_BATCH; // Đầy batch -> dừng, xóa xong rồi liệt kê lại.
-}
-
-common::Status remove_tree_depth(hal::IFileSystem& fs, const char* p_path, uint8_t depth)
-{
-    bool is_dir = false;
-    if (!fs.exists(p_path, is_dir)) {
-        return common::Status::OK;
-    }
-    if (!is_dir) {
-        return fs.remove(p_path);
-    }
-    if (depth >= MAX_TREE_DEPTH) {
-        return common::Status::ERR_NOT_SUPPORTED;
-    }
-    for (;;) {
-        RemoveBatch batch{};
-        common::Status status = fs.list_dir(p_path, &collect_entry, &batch);
-        if (!common::is_ok(status)) {
-            return status;
-        }
-        if (batch.count == 0U) {
-            break;
-        }
-        for (size_t index = 0U; index < batch.count; ++index) {
-            char child[PATH_BUF_LEN];
-            if (!join_path(child, sizeof(child), p_path, batch.entries[index].name)) {
-                return common::Status::ERR_PARAM;
-            }
-            status = remove_tree_depth(fs, child, static_cast<uint8_t>(depth + 1U));
-            if (!common::is_ok(status)) {
-                return status;
-            }
-        }
-    }
-    return fs.remove(p_path);
+    auto* const p_first = static_cast<FirstEntry*>(p_ctx);
+    p_first->entry = entry;
+    p_first->is_found = true;
+    return false;
 }
 
 } // namespace
@@ -92,8 +56,51 @@ common::Status make_dirs(hal::IFileSystem& fs, const char* p_path)
 
 common::Status remove_tree(hal::IFileSystem& fs, const char* p_path)
 {
-    return remove_tree_depth(fs, p_path, 0U);
+    bool is_dir = false;
+    if ((p_path == nullptr) || !fs.exists(p_path, is_dir)) {
+        return common::Status::OK;
+    }
+    if (!is_dir) {
+        return fs.remove(p_path);
+    }
+    // Không đệ quy (stack cố định – gọi được từ task stack nhỏ, cây sâu tùy ý): đi xuống mục đầu tiên cho tới
+    // khi gặp file hoặc thư mục rỗng, xóa nó, lùi lên cha; lặp tới khi chính p_path rỗng.
+    const size_t root_len = std::strlen(p_path);
+    char path[PATH_BUF_LEN];
+    if (root_len >= sizeof(path)) {
+        return common::Status::ERR_PARAM;
+    }
+    (void)std::memcpy(path, p_path, root_len + 1U);
+    for (;;) {
+        FirstEntry first{};
+        common::Status status = fs.list_dir(path, &take_first, &first);
+        if (!common::is_ok(status)) {
+            return status;
+        }
+        if (!first.is_found) { // Thư mục rỗng: xóa rồi lùi lên.
+            status = fs.remove(path);
+            if (!common::is_ok(status) || (std::strlen(path) <= root_len)) {
+                return status;
+            }
+            char* const p_slash = std::strrchr(path, '/');
+            *p_slash = '\0'; // path dài hơn gốc nên chắc chắn có '/'.
+            continue;
+        }
+        const size_t len = std::strlen(path);
+        if (!join_path(&path[len], sizeof(path) - len, "", first.entry.name)) {
+            return common::Status::ERR_PARAM;
+        }
+        if (!first.entry.is_dir) {
+            status = fs.remove(path);
+            path[len] = '\0'; // Về thư mục đang duyệt.
+            if (!common::is_ok(status)) {
+                return status;
+            }
+        }
+        // Thư mục con: path đã trỏ vào nó, vòng sau duyệt tiếp.
+    }
 }
+
 
 common::Status read_small_file(hal::IFileSystem& fs, const char* p_path, char* p_buf, size_t buf_len, size_t& out_len)
 {
