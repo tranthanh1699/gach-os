@@ -181,6 +181,8 @@ private:
     bool m_exit_pending;
     bool m_exiting;
     char m_error[ERROR_BUF_LEN];
+    uint32_t m_fs_used;     /**< gach.fs: byte đã dùng trong thư mục riêng (làm tròn khối), hợp lệ khi m_fs_known. */
+    bool m_fs_known;        /**< Đã tính m_fs_used cho lần chạy này chưa (tính lười, lần gọi gach.fs đầu tiên). */
 };
 
 } // namespace runtime

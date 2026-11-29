@@ -32,3 +32,11 @@ Loại: B (đọc cả cây khi có quyền `files`), C (đọc/ghi cả cây) �
 ## Khác
 - `runtime::uninstall` xóa thêm `data/apps/<id>`. `SDK_VERSION = 9`; `docs/sdk.md` thêm mục `gach.fs`.
 - Kiểm: app thử (cài qua `gach install`) chạy mọi hàm + các ca lỗi, đọc kết quả qua `logcat`; gỡ app → thư mục riêng mất.
+
+## Bổ sung: hạn mức (2026-11-29)
+- 1 MiB / app, mỗi file / thư mục con tính tròn khối 4 KiB (gốc thư mục riêng không tính). Bộ đếm tính lười ở lần
+  gọi `gach.fs` đầu tiên của mỗi lần mở app (duyệt BFS, hàng đợi tĩnh 64 thư mục – vượt thì coi như đầy), sau đó cập
+  nhật theo write / mkdir / remove. `gach.fs.usage() -> used, quota`.
+- Kiểm trên board: dừng đúng ở 63 file 16 KiB (4 KiB thư mục + 63 x 16 KiB = 1 036 288 B); ghi đè cùng cỡ được; xóa
+  giải phóng; mở lại app tính lại khớp.
+

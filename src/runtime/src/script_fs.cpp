@@ -23,8 +23,46 @@ constexpr size_t FS_PATH_LEN = hal::FS_PATH_MAX_LEN + 1U;
 constexpr size_t SKIP_CHUNK = 512U;
 constexpr const char* APP_DATA_ROOT = "data/apps"; /**< Thư mục riêng: data/apps/<id> (flash, xem VFS). */
 constexpr const char* PROC_PREFIX = "proc";
+constexpr uint32_t FS_QUOTA_BYTES = 1024U * 1024U; /**< Hạn mức thư mục riêng mỗi app (flash dùng chung 8000 KB). */
+constexpr uint32_t FS_BLOCK_BYTES = 4096U;         /**< Đơn vị cấp phát LittleFS: mỗi file / thư mục tính tròn lên. */
+constexpr size_t FS_DIR_QUEUE = 64U;               /**< Thư mục tối đa khi tính dung lượng (vượt: coi như đầy). */
 
 uint8_t s_io_buf[FS_IO_MAX]; /**< Bộ đệm đọc (runtime .bss trong PSRAM). */
+char s_dir_queue[FS_DIR_QUEUE][FS_PATH_LEN]; /**< Hàng đợi duyệt theo chiều rộng khi tính dung lượng (không đệ quy). */
+
+/** @return Byte tính vào hạn mức cho một file (ít nhất một khối, tròn lên theo khối). */
+uint32_t charged_bytes(uint32_t size)
+{
+    const uint32_t blocks = (size + FS_BLOCK_BYTES - 1U) / FS_BLOCK_BYTES;
+    return ((blocks == 0U) ? 1U : blocks) * FS_BLOCK_BYTES;
+}
+
+/** @brief Ngữ cảnh tính dung lượng: cộng file, xếp hàng thư mục con. */
+struct UsageScan {
+    const char* p_dir;
+    size_t tail;
+    uint64_t used;
+    bool is_overflow;
+};
+
+bool scan_entry(const hal::DirEntry& entry, void* p_arg)
+{
+    auto* const p_scan = static_cast<UsageScan*>(p_arg);
+    if (!entry.is_dir) {
+        p_scan->used += charged_bytes(entry.size);
+        return true;
+    }
+    p_scan->used += FS_BLOCK_BYTES;
+    if (p_scan->tail >= FS_DIR_QUEUE) {
+        p_scan->is_overflow = true;
+        return false;
+    }
+    const int written = std::snprintf(s_dir_queue[p_scan->tail], FS_PATH_LEN, "%s/%s", p_scan->p_dir, entry.name);
+    if ((written > 0) && (static_cast<size_t>(written) < FS_PATH_LEN)) {
+        p_scan->tail++;
+    }
+    return true;
+}
 
 /** @brief Đường dẫn app đã được kiểm và dịch sang cây file. */
 struct Resolved {
@@ -121,6 +159,65 @@ struct FsApi {
         return make_dirs(*host(p_lua).m_p_fs, root);
     }
 
+    /** @return Byte đã dùng trong thư mục riêng (tính lần đầu bằng cách duyệt cây, sau đó cập nhật theo thao tác). */
+    static uint32_t usage(lua_State* p_lua)
+    {
+        ScriptHost& h = host(p_lua);
+        if (h.m_fs_known) {
+            return h.m_fs_used;
+        }
+        UsageScan scan{nullptr, 1U, 0U, false};
+        (void)std::snprintf(s_dir_queue[0], FS_PATH_LEN, "%s/%s", APP_DATA_ROOT, h.m_manifest.id);
+        for (size_t head = 0U; (head < scan.tail) && !scan.is_overflow; ++head) {
+            scan.p_dir = s_dir_queue[head];
+            (void)h.m_p_fs->list_dir_detailed(s_dir_queue[head], &scan_entry, &scan); // Chưa có thư mục: 0 byte.
+        }
+        // Quá nhiều thư mục để đếm: coi như đầy (chặn ghi thêm) thay vì cho vượt hạn mức.
+        h.m_fs_used = (scan.is_overflow || (scan.used > FS_QUOTA_BYTES)) ? FS_QUOTA_BYTES
+                                                                          : static_cast<uint32_t>(scan.used);
+        h.m_fs_known = true;
+        return h.m_fs_used;
+    }
+
+    /** @return Số thư mục trên đường tới `p_dir` (trong thư mục riêng) chưa tồn tại – mỗi cái tốn một khối khi tạo. */
+    static uint32_t missing_dirs(lua_State* p_lua, const char* p_dir)
+    {
+        char prefix[FS_PATH_LEN];
+        const size_t root_len = std::strlen(APP_DATA_ROOT) + 1U + std::strlen(host(p_lua).m_manifest.id);
+        uint32_t missing = 0U;
+        const size_t len = std::strlen(p_dir);
+        for (size_t end = root_len + 1U; end <= len; ++end) { // Gốc thư mục riêng không tính (như lúc duyệt cây).
+            if ((end == len) || (p_dir[end] == '/')) {
+                (void)std::snprintf(prefix, sizeof(prefix), "%.*s", static_cast<int>(end), p_dir);
+                bool is_dir = false;
+                missing += host(p_lua).m_p_fs->exists(prefix, is_dir) ? 0U : 1U;
+            }
+        }
+        return missing;
+    }
+
+    /** @brief Cập nhật số byte đã dùng (đã biết) theo thay đổi. */
+    static void charge(lua_State* p_lua, int64_t delta)
+    {
+        ScriptHost& h = host(p_lua);
+        const int64_t next = static_cast<int64_t>(h.m_fs_used) + delta;
+        h.m_fs_used = (next < 0) ? 0U : static_cast<uint32_t>(next);
+    }
+
+    // ---- gach.fs.usage() -> used, quota ----
+    static int usage_fn(lua_State* p_lua)
+    {
+        if ((host(p_lua).m_manifest.permissions & PERMISSION_STORAGE) == 0U) {
+            return luaL_error(p_lua, "permission 'storage' not declared in manifest");
+        }
+        const uint32_t start = osal::tick_ms();
+        const uint32_t used = usage(p_lua);
+        credit_io(p_lua, start);
+        lua_pushinteger(p_lua, static_cast<lua_Integer>(used));
+        lua_pushinteger(p_lua, static_cast<lua_Integer>(FS_QUOTA_BYTES));
+        return 2;
+    }
+
     // ---- gach.fs.read(path [, offset [, max]]) ----
     static int read(lua_State* p_lua)
     {
@@ -177,6 +274,17 @@ struct FsApi {
         if (p_slash != nullptr) {
             *p_slash = '\0';
         }
+        // Hạn mức: dung lượng mới = đã dùng - bản cũ của file + bản mới + thư mục cha sắp tạo.
+        const uint32_t used = usage(p_lua);
+        hal::DirEntry old{};
+        const bool has_old = common::is_ok(fs.stat(target.path, old)) && !old.is_dir;
+        const int64_t delta = static_cast<int64_t>(charged_bytes(static_cast<uint32_t>(len))) -
+                              (has_old ? static_cast<int64_t>(charged_bytes(old.size)) : 0) +
+                              (static_cast<int64_t>(missing_dirs(p_lua, parent)) * FS_BLOCK_BYTES);
+        if ((static_cast<int64_t>(used) + delta) > static_cast<int64_t>(FS_QUOTA_BYTES)) {
+            credit_io(p_lua, start);
+            return fail(p_lua, "storage quota exceeded (1 MiB per app)");
+        }
         (void)ensure_app_root(p_lua);
         common::Status status = make_dirs(fs, parent);
         hal::FileHandle handle = hal::INVALID_FILE;
@@ -189,8 +297,10 @@ struct FsApi {
         }
         credit_io(p_lua, start);
         if (!common::is_ok(status)) {
+            host(p_lua).m_fs_known = false; // Ghi dở: đếm lại lần sau cho đúng.
             return fail(p_lua, "write failed (no flash storage or full?)");
         }
+        charge(p_lua, delta);
         lua_pushboolean(p_lua, 1);
         return 1;
     }
@@ -276,12 +386,18 @@ struct FsApi {
         const Resolved target = resolve(p_lua, 1, false);
         require_writable(p_lua, target);
         const uint32_t start = osal::tick_ms();
+        const int64_t delta = static_cast<int64_t>(missing_dirs(p_lua, target.path)) * FS_BLOCK_BYTES;
+        if ((static_cast<int64_t>(usage(p_lua)) + delta) > static_cast<int64_t>(FS_QUOTA_BYTES)) {
+            credit_io(p_lua, start);
+            return fail(p_lua, "storage quota exceeded (1 MiB per app)");
+        }
         (void)ensure_app_root(p_lua);
         const common::Status status = make_dirs(*host(p_lua).m_p_fs, target.path);
         credit_io(p_lua, start);
         if (!common::is_ok(status)) {
             return fail(p_lua, "mkdir failed");
         }
+        charge(p_lua, delta);
         lua_pushboolean(p_lua, 1);
         return 1;
     }
@@ -295,13 +411,15 @@ struct FsApi {
                       "cannot remove the app folder itself");
         hal::IFileSystem& fs = *host(p_lua).m_p_fs;
         const uint32_t start = osal::tick_ms();
-        bool is_dir = false;
-        const bool is_found = fs.exists(target.path, is_dir);
+        (void)usage(p_lua); // Đảm bảo bộ đếm đã có trước khi trừ.
+        hal::DirEntry entry{};
+        const bool is_found = common::is_ok(fs.stat(target.path, entry));
         const common::Status status = is_found ? fs.remove(target.path) : common::Status::ERR_NOT_FOUND;
         credit_io(p_lua, start);
         if (!common::is_ok(status)) {
             return fail(p_lua, is_found ? "remove failed (folder not empty?)" : "no such file");
         }
+        charge(p_lua, -static_cast<int64_t>(entry.is_dir ? FS_BLOCK_BYTES : charged_bytes(entry.size)));
         lua_pushboolean(p_lua, 1);
         return 1;
     }
@@ -311,7 +429,7 @@ void ScriptHost::register_fs(lua_State* p_lua)
 {
     static const luaL_Reg FS[] = {{"read", FsApi::read},   {"write", FsApi::write},   {"list", FsApi::list},
                                   {"exists", FsApi::exists}, {"stat", FsApi::stat},     {"mkdir", FsApi::mkdir},
-                                  {"remove", FsApi::remove}, {nullptr, nullptr}};
+                                  {"remove", FsApi::remove}, {"usage", FsApi::usage_fn}, {nullptr, nullptr}};
     luaL_newlib(p_lua, FS);
 }
 

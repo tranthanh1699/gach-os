@@ -367,6 +367,10 @@ bị từ chối (lỗi Lua); `/` ở đầu bị bỏ qua.
 | `stat(path) -> {size=, dir=, mtime=} \| nil, err` | Thông tin (file trong `proc/` báo size 0: đọc tới hết) |
 | `mkdir(path) -> true \| nil, err` | Tạo thư mục (cả cha) |
 | `remove(path) -> true \| nil, err` | Xóa file hoặc thư mục rỗng (không xóa được gốc thư mục riêng) |
+| `usage() -> used, quota` | Byte đã dùng / hạn mức của thư mục riêng (cần `storage`) |
+
+**Hạn mức 1 MiB / app**: mỗi file và thư mục con tính tròn lên khối 4 KiB (tối thiểu một khối). Vượt hạn mức thì
+`write` / `mkdir` trả `nil, "storage quota exceeded (1 MiB per app)"`; xóa file để giải phóng.
 
 Lỗi dùng sai (thiếu quyền, đường dẫn thoát sandbox, ghi vào `proc/`, dữ liệu quá 16 KiB) là lỗi Lua; lỗi I/O (không có
 file, flash đầy) trả `nil, err`. Ghi flash chậm (~80 KB/s): ghi file lớn nên chia nhỏ hoặc tránh ghi liên tục.
@@ -398,7 +402,7 @@ Thư viện Lua có sẵn: `string`, `table`, `math`, `utf8`, `coroutine` và c�
 | Timer | 32 / app | Lỗi `too many timers` |
 | Ảnh / canvas (SDK v8) | 256 ảnh, tổng 8 MiB / app (gồm bộ đệm canvas) | Lỗi `asset memory full` |
 | Sprite `gach.game` (SDK v8) | 1024; 64 sheet; 16 nhóm; 8 lớp | Lỗi `too many sprites` |
-| `gach.fs` (SDK v9) | 16 KiB / lần read hoặc write; 128 mục / list; thư mục riêng chung 8000 KB flash với hệ thống | Lỗi Lua / `nil, err` |
+| `gach.fs` (SDK v9) | Thư mục riêng 1 MiB / app (khối 4 KiB); 16 KiB / lần read hoặc write; 128 mục / list | `nil, "storage quota exceeded..."` / lỗi Lua |
 | App cài đồng thời | 128 | Báo lỗi `too many apps installed`, gói được giữ lại trong `/install` |
 | App script mở cùng lúc | 1 (mở app khác sẽ đóng app trước) | |
 

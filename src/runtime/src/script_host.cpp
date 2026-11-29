@@ -1492,7 +1492,7 @@ ScriptHost::ScriptHost()
       m_bindings{}, m_p_keyboard(nullptr), m_p_alert(nullptr), m_alert_ref(LUA_NOREF), m_p_toast(nullptr), m_p_http(nullptr), m_p_net_timer(nullptr),
       m_net_ref(LUA_NOREF), m_app_ref(LUA_NOREF),
       m_load_handle(hal::INVALID_FILE), m_deadline(0U), m_in_call(false), m_faulted(false), m_exit_pending(false),
-      m_exiting(false), m_error{}
+      m_exiting(false), m_error{}, m_fs_used(0U), m_fs_known(false)
 {
 }
 
@@ -1541,6 +1541,7 @@ common::Status ScriptHost::start(const Manifest& manifest, lv_obj_t* p_root, fw:
 
     m_allocator.reset(m_arena.p_base, m_arena.size);
     m_assets.reset(m_asset_region);
+    m_fs_known = false; // Thư mục riêng có thể đã đổi từ ngoài (gach push...): tính lại ở lần gach.fs đầu tiên.
     m_p_lua = lua_newstate(&arena_alloc, &m_allocator);
     if (m_p_lua == nullptr) {
         fault("out of memory (arena too small)");
