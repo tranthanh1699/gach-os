@@ -509,6 +509,48 @@ class MirrorTest(unittest.TestCase):
         self.assertIsNone(gach.mirror_input_line("down x y"))
 
 
+class ShellMirrorTest(unittest.TestCase):
+    def run_shell(self, lines):
+        import builtins
+        calls, sent = [], []
+        feed = iter(lines)
+        orig_input, orig_mirror = builtins.input, gach.do_mirror
+        builtins.input = lambda _prompt="": next(feed)
+        gach.do_mirror = lambda link, fps, quality, port, browser: calls.append((fps, quality, browser)) or 0
+
+        class FakeLink:
+            video_sink = "left over"
+            def command(self, line, on_text=print, timeout=0):
+                sent.append(line)
+                return True, ""
+        try:
+            link = FakeLink()
+            gach.do_shell(link)
+        finally:
+            builtins.input, gach.do_mirror = orig_input, orig_mirror
+        return calls, sent, link
+
+    def test_shell_mirror_runs_pc_viewer(self):
+        calls, sent, link = self.run_shell(["mirror", "exit"])
+        self.assertEqual(calls, [(30, 80, True)])
+        self.assertEqual(sent, [])                  # không gửi "mirror" thô xuống board
+        self.assertIsNone(link.video_sink)          # thoát mirror: shell không còn nhận hình
+
+    def test_shell_mirror_with_fps_quality(self):
+        calls, _, _ = self.run_shell(["mirror 60 90", "exit"])
+        self.assertEqual(calls, [(60, 90, True)])
+
+    def test_shell_mirror_start_opens_viewer(self):
+        calls, sent, _ = self.run_shell(["mirror start", "mirror start 45 70", "exit"])
+        self.assertEqual(calls, [(30, 80, True), (45, 70, True)])
+        self.assertEqual(sent, [])
+
+    def test_shell_board_mirror_subcommands_pass_through(self):
+        calls, sent, _ = self.run_shell(["mirror stat", "exit"])
+        self.assertEqual(calls, [])
+        self.assertEqual(sent, ["mirror stat"])
+
+
 class FastCodecTest(unittest.TestCase):
     def test_codec_fast_enough_for_video(self):
         data = bytes(range(256)) * 16  # 4 KiB

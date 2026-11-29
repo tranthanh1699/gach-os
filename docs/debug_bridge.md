@@ -69,6 +69,8 @@ tools/gach mirror --fps 60 --quality 90 --no-browser
 - **Record** ghi `.webm` (canvas của trang), **Screenshot** lưu PNG. Dòng trạng thái: fps, KB/s.
 - Board chỉ nén khi LVGL vẽ khung mới: màn đứng yên = 0 byte. Máy tính đọc chậm → board bỏ khung, UI không chậm.
 - Lệnh khác (`logcat`, `screenshot`...) chạy song song qua gach server. Ctrl-C → `mirror stop`.
+- Trong `gach shell`: gõ `mirror` hoặc `mirror start [fps] [quality]` (Ctrl-C quay lại `gach>`). `mirror
+  stop|key|stat` là lệnh của board, gửi nguyên văn.
 
 ## 2. Hành vi log
 

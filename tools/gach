@@ -875,6 +875,15 @@ def do_shell(link: Link) -> int:
         parts = line.split()
         if parts[0] in ("exit", "quit"):
             return 0
+        viewer_args = parts[2:] if parts[1:2] == ["start"] else parts[1:]
+        if parts[0] == "mirror" and len(viewer_args) <= 2 and all(p.isdigit() for p in viewer_args):
+            # `mirror [start] [fps] [quality]`: trình xem chạy ở máy tính (HTTP + trình duyệt), tự gửi `mirror start`
+            # xuống board. Ctrl-C -> dừng mirror, quay lại gach>. stop|key|stat: lệnh board, gửi nguyên văn.
+            fps = int(viewer_args[0]) if viewer_args else 30
+            quality = int(viewer_args[1]) if len(viewer_args) > 1 else 80
+            do_mirror(link, fps, quality, MIRROR_HTTP_PORT, True)
+            link.video_sink = None
+            continue
         if parts[0] == "install" and len(parts) > 1:
             do_install(link, parts[1:])
         elif parts[0] == "app" and local_packages(parts[1:]) is not None:
@@ -1342,8 +1351,7 @@ def do_mirror(link: Link, fps: int, quality: int, http_port: int, open_browser: 
     def interrupt(_signum, _frame):
         raise KeyboardInterrupt
     # Chạy nền / bị kill: vẫn gửi `mirror stop` (SIGINT có thể bị bỏ qua khi chạy nền từ shell không tương tác).
-    signal.signal(signal.SIGINT, interrupt)
-    signal.signal(signal.SIGTERM, interrupt)
+    old_handlers = (signal.signal(signal.SIGINT, interrupt), signal.signal(signal.SIGTERM, interrupt))
     mirror = Mirror(link)
     link.subscribe_video()
     ok, msg = link.command(f"mirror start {fps} {quality}")
@@ -1353,9 +1361,11 @@ def do_mirror(link: Link, fps: int, quality: int, http_port: int, open_browser: 
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", http_port), make_mirror_handler(mirror))
     httpd.daemon_threads = True
     url = f"http://127.0.0.1:{httpd.server_address[1]}/"
-    print(f"gach mirror: {msg} -> {url} (Ctrl-C to stop)", file=sys.stderr)
-    if open_browser:
-        webbrowser.open(url)
+    print(f"gach mirror: {msg}", file=sys.stderr)
+    print(f"  open in browser: {url}   (Record / Screenshot / Back / Home are on that page; Ctrl-C to stop)",
+          file=sys.stderr)
+    if open_browser and not webbrowser.open(url):
+        print("  (could not launch a browser automatically: open the link above yourself)", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -1363,6 +1373,8 @@ def do_mirror(link: Link, fps: int, quality: int, http_port: int, open_browser: 
     finally:
         httpd.server_close()
         link.command("mirror stop", on_text=lambda _t: None, timeout=3.0)
+        signal.signal(signal.SIGINT, old_handlers[0])   # Gọi từ gach shell: trả Ctrl-C về cho shell.
+        signal.signal(signal.SIGTERM, old_handlers[1])
     return 0
 
 
@@ -1438,6 +1450,7 @@ def main() -> int:
     sub.add_parser("server", help="chạy gach server ở tiền cảnh (bình thường tự khởi động nền)")
     sub.add_parser("kill-server", help="dừng gach server (nhả cổng serial)")
     mirror_cmd = sub.add_parser("mirror", help="xem + điều khiển màn hình board trong trình duyệt (cần cổng USB HS)")
+    mirror_cmd.add_argument("start", nargs="?", choices=["start"], help=argparse.SUPPRESS)  # `gach mirror start`
     mirror_cmd.add_argument("--fps", type=int, default=30)
     mirror_cmd.add_argument("--quality", type=int, default=80)
     mirror_cmd.add_argument("--http", type=int, default=MIRROR_HTTP_PORT, help="cổng HTTP cục bộ")
