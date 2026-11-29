@@ -1,7 +1,12 @@
 """Unit test cho tools/gach: COBS, CRC, đóng/mở khung (khớp src/runtime/src/frame_codec.hpp)."""
 import importlib.machinery
 import importlib.util
+import os
+import pty
 import random
+import select
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -98,19 +103,352 @@ class CodecTest(unittest.TestCase):
         self.assertEqual(gach.crash_firmware_sha(lines), "f5c39ed90")
         self.assertEqual(gach.crash_firmware_sha(["no crash"]), "")
 
-    def test_gshot_to_png(self):
-        import struct, zlib
-        data = b"GSHT" + struct.pack("<HH", 2, 1) + struct.pack("<HH", 0xF800, 0x001F)
-        png = gach.gshot_to_png(data)
+    def test_rgb565_to_png_pixels(self):
+        import struct
+        data = struct.pack("<4H", 0xF800, 0x07E0, 0x001F, 0xFFFF)  # 2x2: đỏ, lục, lam, trắng
+        png = gach.rgb565_to_png(2, 2, data)
         self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
-        idat = png[png.index(b"IDAT") + 4:]
-        raw = zlib.decompressobj().decompress(idat)
-        self.assertEqual(raw[:7], bytes([0, 255, 0, 0, 0, 0, 255]))
+        self.assertEqual(decode_png_rgb(png), [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)])
+
+    def test_rgb565_to_png_fast(self):
+        start = time.monotonic()
+        gach.rgb565_to_png(1280, 800, bytes(range(256)) * 8000)
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_rgb565_to_png_rejects_short_data(self):
         with self.assertRaises(ValueError):
-            gach.gshot_to_png(b"GSHT" + struct.pack("<HH", 4, 4))
+            gach.rgb565_to_png(4, 4, bytes(10))
 
     def test_raw_log_is_not_a_frame(self):
         self.assertIsNone(gach.decode_frame(b"I (123) main: OS started\r\n"))
+
+
+def decode_png_rgb(png: bytes) -> list[tuple[int, int, int]]:
+    """Giải PNG RGB8 không nén lọc (filter 0) do rgb565_to_png tạo -> danh sách điểm ảnh."""
+    import struct
+    import zlib
+    width, height = struct.unpack(">II", png[16:24])
+    pos, idat = 8, b""
+    while pos < len(png):
+        (length,), kind = struct.unpack(">I", png[pos:pos + 4]), png[pos + 4:pos + 8]
+        if kind == b"IDAT":
+            idat += png[pos + 8:pos + 8 + length]
+        pos += 12 + length
+    raw = zlib.decompress(idat)
+    stride = 1 + width * 3
+    pixels = []
+    for y in range(height):
+        row = raw[y * stride:(y + 1) * stride]
+        assert row[0] == 0
+        pixels += [tuple(row[1 + x * 3:4 + x * 3]) for x in range(width)]
+    return pixels
+
+
+class FakeBoard:
+    """Board giả trên pty: trả HELLO cho PING, RESP "echo:<lệnh>" cho CMD, phát LOG đều đặn."""
+
+    def __init__(self, mtu: int = 256, log_period: float = 0.05):
+        self.master, self.slave = pty.openpty()
+        import tty
+        tty.setraw(self.slave)
+        self.path = os.ttyname(self.slave)
+        self.mtu = mtu
+        self.received_types: list[int] = []
+        self.received: list[tuple[int, int, bytes]] = []
+        self.alive = True
+        self.lock = threading.Lock()
+        threading.Thread(target=self._run, daemon=True).start()
+        if log_period:
+            threading.Thread(target=self._logger, args=(log_period,), daemon=True).start()
+
+    def _send(self, ftype: int, fid: int, data: bytes = b"") -> None:
+        with self.lock:
+            if self.alive:
+                os.write(self.master, gach.encode_frame(ftype, fid, data))
+
+    def _logger(self, period: float) -> None:
+        count = 0
+        while self.alive:
+            count += 1
+            try:
+                self._send(gach.TYPE_LOG, 0, f"I ({count}) fake: tick\n".encode())
+            except OSError:
+                return
+            time.sleep(period)
+
+    def handle(self, ftype: int, fid: int, data: bytes) -> None:
+        if ftype == gach.TYPE_PING:
+            self._send(gach.TYPE_HELLO, fid, f"gach-bridge 2 FAKE mtu={self.mtu}".encode())
+        elif ftype == gach.TYPE_CMD:
+            time.sleep(0.002)
+            self._send(gach.TYPE_RESP, fid, b"\x00echo:" + data)
+        elif ftype == gach.TYPE_DATA_IN:
+            self._send(gach.TYPE_ACK_OUT, fid, b"\x00")
+
+    def _run(self) -> None:
+        buf = b""
+        while self.alive:
+            try:
+                ready, _, _ = select.select([self.master], [], [], 0.1)
+                if not ready:
+                    continue
+                buf += os.read(self.master, 65536)
+            except OSError:
+                return
+            *chunks, buf = buf.split(b"\x00")
+            for chunk in chunks:
+                frame = gach.decode_frame(chunk) if chunk else None
+                if frame is not None:
+                    self.received_types.append(frame[0])
+                    self.received.append(frame)
+                    self.handle(*frame)
+
+    def close(self) -> None:
+        with self.lock:
+            self.alive = False
+            os.close(self.master)
+            os.close(self.slave)
+
+
+class ServerTestBase(unittest.TestCase):
+    MTU = 256
+
+    def setUp(self):
+        self.fake_board = FakeBoard(mtu=self.MTU)
+        self.server = gach.Server(lambda: self.fake_board.path, ("127.0.0.1", 0))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.clients = []
+
+    def tearDown(self):
+        for client in self.clients:
+            client.close()
+        self.server.shutdown()
+        if self.fake_board.alive:
+            self.fake_board.close()
+
+    def client(self):
+        link = gach.Link(gach.TcpPort(self.server.address))
+        link.connect()
+        self.clients.append(link)
+        return link
+
+
+class ServerTest(ServerTestBase):
+    def test_command_through_server(self):
+        ok, msg = self.client().command("info")
+        self.assertTrue(ok)
+        self.assertEqual(msg, "echo:info")
+
+    def test_two_clients_serialized(self):
+        results = {}
+
+        def worker(name, link):
+            results[name] = [(f"{name}{i}", link.command(f"{name}{i}")) for i in range(20)]
+
+        threads = [threading.Thread(target=worker, args=(n, self.client())) for n in ("a", "b")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        pairs = results["a"] + results["b"]
+        self.assertEqual(len(pairs), 40)
+        self.assertTrue(all(ok and msg == f"echo:{cmd}" for cmd, (ok, msg) in pairs))
+
+    def test_log_fanout(self):
+        a, b = self.client(), self.client()
+        sa, sb = [], []
+        a.log_sink = sa.append
+        b.log_sink = sb.append
+        time.sleep(0.4)
+        self.assertTrue(sa and sb)
+
+    def test_lock_released_on_disconnect(self):
+        a = self.client()
+        a.send(gach.TYPE_HOST_LOCK, 0)
+        self.assertIsNotNone(a.wait(lambda f: f[0] == gach.TYPE_HOST_GRANTED, 2.0))
+        a.close()
+        ok, _ = self.client().command("info", timeout=2.0)
+        self.assertTrue(ok)
+
+    def test_host_frames_never_reach_board(self):
+        c = self.client()
+        c.log_sink = lambda _t: None
+        c.command("info")
+        self.assertFalse(any(0x10 <= t < 0x20 or t >= 0x90 for t in self.fake_board.received_types))
+
+    def test_device_lost_reported(self):
+        c = self.client()
+        self.fake_board.close()
+        self.assertIsNotNone(c.wait(lambda f: f[0] == gach.TYPE_HOST_ERROR, 3.0))
+
+    def test_video_only_to_subscribers(self):
+        watcher, other = self.client(), self.client()
+        got, leaked = [], []
+        watcher.video_sink = lambda fid, data: got.append((fid, data))
+        other.video_sink = lambda fid, data: leaked.append((fid, data))
+        watcher.subscribe_video()
+        time.sleep(0.2)
+        for part in split_video(9, 8, 8, 90, b"jpegdata" * 1000, 4096):
+            self.fake_board._send(gach.TYPE_VIDEO, *part)
+        time.sleep(0.3)
+        assembler = gach.VideoAssembler()
+        images = [img for img in (assembler.feed(fid, data) for fid, data in got) if img]
+        self.assertEqual(images, [(8, 8, 90, b"jpegdata" * 1000)])
+        self.assertEqual(leaked, [])
+
+    def test_hello_cached_by_server(self):
+        self.client()
+        before = self.fake_board.received_types.count(gach.TYPE_PING)
+        hello = self.client().connect()
+        self.assertTrue(hello.startswith("gach-bridge"))
+        self.assertLessEqual(self.fake_board.received_types.count(gach.TYPE_PING) - before, 1)
+
+
+class ProtocolV2Test(ServerTestBase):
+    MTU = 4096
+
+    def test_parse_hello_v2(self):
+        self.assertEqual(gach.parse_hello("gach-bridge 2 JC8012P4A1C mtu=4096"), (2, "JC8012P4A1C", 4096))
+
+    def test_parse_hello_v1_defaults_mtu(self):
+        self.assertEqual(gach.parse_hello("gach-bridge 1 JC8012P4A1C"), (1, "JC8012P4A1C", 256))
+
+    def test_push_chunks_follow_mtu(self):
+        import tempfile
+        link = self.client()
+        self.assertEqual(link.mtu, 4096)
+        with tempfile.NamedTemporaryFile() as tmp:
+            tmp.write(bytes(10000))
+            tmp.flush()
+            self.fake_board.handle = self._push_board(self.fake_board.handle)
+            ok, _ = link.push(Path(tmp.name), "x.bin")
+        sizes = [len(d) for t, _, d in self.fake_board.received if t == gach.TYPE_DATA_IN]
+        self.assertTrue(ok)
+        self.assertEqual(sizes, [4096, 4096, 1808])
+
+    def _push_board(self, base):
+        board = self.fake_board
+        state = {"left": 0}
+
+        def handle(ftype, fid, data):
+            if ftype == gach.TYPE_CMD and data.startswith(b"push "):
+                state["left"] = int(data.split()[2])
+                board._send(gach.TYPE_RESP, fid, b"\x00ready")
+            elif ftype == gach.TYPE_DATA_IN:
+                state["left"] -= len(data)
+                board._send(gach.TYPE_ACK_OUT, fid, b"\x00")
+                if state["left"] == 0:
+                    board._send(gach.TYPE_RESP, fid, b"\x00done")
+            else:
+                base(ftype, fid, data)
+        return handle
+
+
+class FindPortTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sys = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add_acm(self, name, product):
+        dev = self.sys / name / "device"
+        (dev.parent).mkdir(parents=True)
+        usb = self.sys / f"usb-{name}"
+        usb.mkdir()
+        (usb / "product").write_text(product + "\n")
+        iface = usb / "iface"
+        iface.mkdir()
+        dev.symlink_to(iface)
+
+    def test_find_port_prefers_gach_product(self):
+        self.add_acm("ttyACM0", "USB JTAG/serial debug unit")
+        self.add_acm("ttyACM1", "gach-os")
+        self.assertEqual(gach.find_port(None, sys_tty=self.sys, env={}), "/dev/ttyACM1")
+
+    def test_find_port_explicit_wins(self):
+        self.add_acm("ttyACM1", "gach-os")
+        self.assertEqual(gach.find_port("/dev/ttyUSB3", sys_tty=self.sys, env={}), "/dev/ttyUSB3")
+        self.assertEqual(gach.find_port(None, sys_tty=self.sys, env={"GACH_PORT": "/dev/x"}), "/dev/x")
+
+    def test_find_port_falls_back_to_uart(self):
+        self.add_acm("ttyACM0", "USB JTAG/serial debug unit")
+        self.assertEqual(gach.find_port(None, sys_tty=self.sys, env={}), "/dev/ttyUSB0")
+
+
+def split_video(seq: int, w: int, h: int, rot: int, jpeg: bytes, mtu: int) -> list[tuple[int, bytes]]:
+    """Đóng gói một ảnh thành các mảnh VIDEO (id khung, dữ liệu) như bridge_mirror.cpp."""
+    import struct
+    first = struct.pack("<IHHHI", seq, w, h, rot, len(jpeg))
+    take = mtu - len(first)
+    parts = [(0, first + jpeg[:take])]
+    offset = take
+    while offset < len(jpeg):
+        head = struct.pack("<II", seq, offset)
+        take = mtu - len(head)
+        parts.append((1, head + jpeg[offset:offset + take]))
+        offset += take
+    return parts
+
+
+class MirrorTest(unittest.TestCase):
+    JPEG = bytes(range(256)) * 40
+
+    def test_video_assembler_single_and_multi(self):
+        a = gach.VideoAssembler()
+        parts = split_video(1, 800, 1280, 90, self.JPEG, 4096)
+        self.assertGreater(len(parts), 1)
+        out = [a.feed(*p) for p in parts]
+        self.assertEqual(out[-1], (800, 1280, 90, self.JPEG))
+        self.assertTrue(all(o is None for o in out[:-1]))
+
+    def test_video_assembler_new_seq_drops_partial(self):
+        a = gach.VideoAssembler()
+        a.feed(*split_video(1, 8, 8, 0, self.JPEG, 4096)[0])
+        out = [a.feed(*p) for p in split_video(2, 8, 8, 0, b"xyz", 4096)]
+        self.assertEqual(out, [(8, 8, 0, b"xyz")])
+
+    def test_video_assembler_gap_drops_frame(self):
+        a = gach.VideoAssembler()
+        parts = split_video(3, 8, 8, 0, self.JPEG, 4096)
+        self.assertIsNone(a.feed(*parts[0]))
+        self.assertIsNone(a.feed(*parts[2]))
+        self.assertTrue(a.need_key)
+        self.assertTrue(all(a.feed(*p) is None for p in parts[3:]))
+
+    def test_video_assembler_lost_first_part_ignored(self):
+        a = gach.VideoAssembler()
+        parts = split_video(4, 8, 8, 0, self.JPEG, 4096)
+        self.assertTrue(all(a.feed(*p) is None for p in parts[1:]))
+
+    def test_video_backpressure_drops_old(self):
+        f = gach.LatestFrame()
+        f.put(b"a")
+        f.put(b"b")
+        self.assertEqual(f.get(timeout=0.1), b"b")
+        self.assertIsNone(f.get(timeout=0.05))
+
+    def test_input_mapping(self):
+        self.assertEqual(gach.mirror_input_line("down 10 20"), "input down 10 20")
+        self.assertEqual(gach.mirror_input_line("move 1279 799"), "input move 1279 799")
+        self.assertEqual(gach.mirror_input_line("up 5 6"), "input up 5 6")
+        self.assertEqual(gach.mirror_input_line("back"), "back")
+        self.assertEqual(gach.mirror_input_line("home"), "home")
+        self.assertEqual(gach.mirror_input_line("key"), "mirror key")
+        self.assertIsNone(gach.mirror_input_line("rm -r /"))
+        self.assertIsNone(gach.mirror_input_line("down 1 2; reboot"))
+        self.assertIsNone(gach.mirror_input_line("down x y"))
+
+
+class FastCodecTest(unittest.TestCase):
+    def test_codec_fast_enough_for_video(self):
+        data = bytes(range(256)) * 16  # 4 KiB
+        start = time.monotonic()
+        for _ in range(500):  # ~2 MB
+            assert gach.decode_frame(gach.encode_frame(gach.TYPE_DATA_OUT, 1, data)[1:-1])[2] == data
+        self.assertLess(time.monotonic() - start, 1.0)
 
 
 if __name__ == "__main__":

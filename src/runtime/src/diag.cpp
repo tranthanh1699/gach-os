@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "common/log.hpp"
 #include "common/string_utils.hpp"
 #include "hal_api/board.hpp"
 #include "osal/osal.hpp"
@@ -142,6 +143,8 @@ void diag_boot(const hal::Devices& devices)
     }
     s_boot_count = boot.boot_count;
     const char* const p_reset = reset_text(boot.reason);
+    LOGI("boot", "reset=%s boot#=%u", (p_reset != nullptr) ? p_reset : "normal",
+         static_cast<unsigned>(boot.boot_count));
     if (p_reset == nullptr) {
         return;
     }

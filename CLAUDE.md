@@ -18,9 +18,11 @@ Hệ điều hành giao diện kiểu điện thoại (Nokia S60 / Android) cho 
 python3 -m unittest tools/test_layer_check.py
 ./appstore/gapp.sh pack                       # đóng gói app cài thêm (appstore/apps -> appstore/dist/*.gapp)
 tools/gach install appstore/dist/x.gapp       # cài app qua cáp USB (debug bridge kiểu adb): logcat, shell, push/pull...
+tools/gach mirror                             # xem + điều khiển màn hình board trong trình duyệt (cổng USB3 "High speed")
 python3 -m unittest tools/test_gach.py
 ```
 Debug bridge: [`docs/debug_bridge.md`](docs/debug_bridge.md).
+Cổng: `gach` tự dùng cổng USB3 HS (`/dev/ttyACM*`, product `gach-os`) nếu có, không thì `/dev/ttyUSB0` (USB1, cũng là cổng nạp); lệnh chạy song song qua `gach server` – `./build.sh flash` tự `gach kill-server` trước khi nạp.
 **Tự kiểm UI trên board** (không cần Kỹ sư V chạm tay): `tools/gach screenshot 2 /tmp/x.png` (đọc ảnh để xem bố cục) + `tools/gach input tap|press|swipe|drag ...` (tọa độ pixel 1280x800, lấy từ ảnh chụp scale 2 nhân 2). Dùng sau mọi thay đổi giao diện trước khi báo xong.
 
 **Phát hành / cập nhật app Lua (kho trực tuyến trên GitHub Pages)** – chi tiết: [`appstore/README.md`](appstore/README.md):

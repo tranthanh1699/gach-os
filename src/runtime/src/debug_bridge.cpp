@@ -30,7 +30,7 @@ namespace runtime {
 namespace {
 
 // ---- Giao thức ----
-constexpr uint8_t PROTOCOL_VERSION = 1U;
+constexpr uint8_t PROTOCOL_VERSION = 2U;            /**< v2: khung lớn theo cổng (HELLO báo mtu). */
 constexpr uint8_t TYPE_CMD = 0x01U;
 constexpr uint8_t TYPE_DATA_IN = 0x02U;
 constexpr uint8_t TYPE_ACK_IN = 0x03U;
@@ -47,8 +47,10 @@ constexpr uint8_t FRAME_DELIMITER = 0x00U;
 
 constexpr size_t HEADER_BYTES = 2U;                   /**< type + id */
 constexpr size_t CRC_BYTES = 2U;
-constexpr size_t MAX_DATA = 256U;                     /**< Dữ liệu tối đa mỗi khung. */
-constexpr size_t MAX_PAYLOAD = HEADER_BYTES + MAX_DATA + CRC_BYTES;
+constexpr size_t MAX_DATA_LIMIT = 4096U;              /**< Dữ liệu tối đa mỗi khung trên mọi cổng (USB HS). */
+constexpr size_t CMD_LINE_MAX = 256U;                 /**< Dòng lệnh dài nhất. */
+constexpr size_t LOG_CHUNK = 256U;                    /**< >= dòng log dài nhất (kể cả '\n'). */
+constexpr size_t MAX_PAYLOAD = HEADER_BYTES + MAX_DATA_LIMIT + CRC_BYTES;
 constexpr size_t MAX_ENCODED = MAX_PAYLOAD + (MAX_PAYLOAD / 254U) + 2U;
 constexpr size_t RX_LINE_MAX = MAX_ENCODED + 8U;      /**< Khung dài hơn -> rác, bỏ qua. */
 constexpr size_t TEXT_BUF_LEN = 200U;
@@ -65,10 +67,14 @@ constexpr uint32_t REBOOT_DELAY_MS = 200U;            /**< Cho RESP kịp ra dâ
 constexpr uint32_t TASK_STACK_BYTES = 6U * 1024U;
 constexpr uint8_t TASK_PRIORITY = 2U;                 /**< Dưới task UI: bridge không làm giật giao diện. */
 constexpr int8_t TASK_CORE = 0;                        /**< Việc nền ở core 0, UI ở core 1 (fw::config::UI_TASK_CORE). */
-constexpr size_t READ_CHUNK = 128U;
+constexpr size_t READ_CHUNK = 2048U;
+constexpr uint32_t IDLE_WAIT_MS = 5U;                 /**< Cả hai cổng rỗng: chờ cổng phiên ngắn rồi hỏi lại. */
+constexpr size_t PORT_COUNT = 2U;                     /**< Cổng chính (UART) + cổng phụ (USB). */
 
 const hal::Devices* s_p_devices = nullptr;
-hal::IDebugPort* s_p_port = nullptr;
+hal::IDebugPort* s_p_port = nullptr;                  /**< Cổng của phiên hiện tại (TX đi ra đây). */
+hal::IDebugPort* s_ports[PORT_COUNT] = {};
+size_t s_port_count = 0U;
 bool s_is_tx_busy = false;                            /**< Chống vào lại cùng task (mutex OSAL là đệ quy). */
 bool s_is_running = false;
 volatile bool s_is_session = false;                   /**< Có máy tính đang kết nối (log đóng khung). */
@@ -76,10 +82,19 @@ volatile uint32_t s_last_rx_ms = 0U;
 
 uint8_t s_tx_payload[MAX_PAYLOAD];
 uint8_t s_tx_frame[MAX_ENCODED + 2U];
-uint8_t s_rx_line[RX_LINE_MAX];
-size_t s_rx_len = 0U;
-bool s_rx_overflow = false;
+/** @brief Trạng thái tách khung riêng của từng cổng (hai cổng nhận xen kẽ). */
+struct RxState {
+    uint8_t line[RX_LINE_MAX];
+    size_t len;
+    bool is_overflow;
+    uint8_t chunk[READ_CHUNK];
+    size_t chunk_len;
+    size_t chunk_pos;
+};
+
+RxState s_rx[PORT_COUNT];
 uint8_t s_rx_payload[MAX_PAYLOAD];
+uint8_t s_pull_chunk[MAX_DATA_LIMIT];                 /**< Đoạn file khi pull (stack bridge quá nhỏ cho 4 KiB). */
 
 // Trạng thái push (máy tính -> board).
 hal::FileHandle s_push_handle = hal::INVALID_FILE;
@@ -100,10 +115,20 @@ osal::Mutex& tx_mutex()
     return s_mutex;
 }
 
+/** @return Dữ liệu tối đa mỗi khung trên cổng đang dùng. */
+size_t port_max_data()
+{
+    if (s_p_port == nullptr) {
+        return hal::IDebugPort::DEFAULT_MAX_DATA;
+    }
+    const size_t limit = s_p_port->max_data();
+    return (limit < MAX_DATA_LIMIT) ? limit : MAX_DATA_LIMIT;
+}
+
 /** @brief Đóng khung và ghi ra cổng (một lần ghi liền khối). */
 bool send_frame(uint8_t type, uint8_t id, const uint8_t* p_data, size_t len, uint32_t lock_timeout_ms)
 {
-    if ((s_p_port == nullptr) || (len > MAX_DATA) || !tx_mutex().lock(lock_timeout_ms)) {
+    if ((s_p_port == nullptr) || (len > port_max_data()) || !tx_mutex().lock(lock_timeout_ms)) {
         return false;
     }
     if (s_is_tx_busy) { // Log phát sinh ngay trong đường ghi (driver UART) -> bỏ, không ghi đè buffer đang gửi.
@@ -217,7 +242,7 @@ const HelpEntry HELP[] = {
     {"files", "push <local> <remote>", "[pc] copy a file to the card"},
     {"files", "pull <remote> [local|-]", "[pc] copy a file from the card"},
     {"logs", "logcat [-f]", "[pc] log history then live log (-f: live only)"},
-    {"logs", "dmesg", "log history (32 KB, from boot)"},
+    {"logs", "dmesg [-p]", "log history (32 KB, from boot); -p = previous run (before reboot/crash)"},
     {"logs", "log [n] [-l e|w|i|d|v]", "last n log lines (default 50), optionally only level w or worse"},
     {"logs", "log level [tag] [e|w|i|d|v|n]", "show / change log levels (same as loglevel)"},
     {"logs", "log filter <tag|text> [-l w] [-n N]", "log lines containing text, at level w or worse"},
@@ -235,6 +260,8 @@ const HelpEntry HELP[] = {
     {"ui", "input tap x y | input press x y [ms]", "fake touch: tap / long press at screen pixel (1280x800)"},
     {"ui", "input swipe x1 y1 x2 y2 [ms]", "fake swipe (scroll, change page)"},
     {"ui", "input drag x1 y1 x2 y2 [hold_ms] [ms]", "long press then drag (move an icon)"},
+    {"ui", "input down x y | input move x y | input up x y", "live touch, returns at once (gach mirror)"},
+    {"ui", "mirror start [fps] [quality] | stop | key | stat", "stream the screen as JPEG over USB (gach mirror)"},
     {"ui", "screenshot [scale] [file.png]", "[pc] capture the screen (scale 1-8, default 4 = 320x200) to a PNG"},
     {"ui", "perf [reset|bench]", "redraw statistics / full-screen redraw benchmark"},
     {"ui", "uidiag", "UI task state (works even when the UI hangs)"},
@@ -475,6 +502,19 @@ void on_push_data(const Frame& frame)
 
 bool read_frame(Frame& frame, uint32_t timeout_ms); // Dùng trong pull (chờ ACK).
 
+/** @brief Chờ ACK của máy tính cho đoạn id (dừng-và-chờ). */
+bool wait_ack(uint8_t id, uint32_t timeout_ms)
+{
+    Frame ack{};
+    const uint32_t start = osal::tick_ms();
+    while ((osal::tick_ms() - start) < timeout_ms) {
+        if (read_frame(ack, READ_TIMEOUT_MS) && (ack.type == TYPE_ACK_IN) && (ack.id == id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void cmd_pull(uint8_t id, const char* p_path)
 {
     hal::IFileSystem* const p_fs = filesystem();
@@ -495,25 +535,20 @@ void cmd_pull(uint8_t id, const char* p_path)
         return;
     }
     send_resp(id, true, "sending");
-    uint8_t chunk[MAX_DATA];
+    uint8_t* const p_chunk = s_pull_chunk;
+    const size_t chunk_size = port_max_data();
     uint8_t seq = 0U;
     bool is_ok = true;
     for (;;) {
         size_t got = 0U;
-        status = p_fs->read(handle, chunk, sizeof(chunk), got); // File riêng của bridge: không cần UiLock.
+        status = p_fs->read(handle, p_chunk, chunk_size, got); // File riêng của bridge: không cần UiLock.
         if (!common::is_ok(status)) {
             is_ok = false;
             break;
         }
         // Đoạn rỗng = hết file. Mỗi đoạn chờ ACK của máy tính (dừng-và-chờ: chắc chắn qua UART).
-        (void)send_frame(TYPE_DATA_OUT, seq, chunk, got, osal::WAIT_FOREVER);
-        Frame ack{};
-        bool is_acked = false;
-        const uint32_t start = osal::tick_ms();
-        while (!is_acked && ((osal::tick_ms() - start) < PULL_ACK_TIMEOUT_MS)) {
-            is_acked = read_frame(ack, READ_TIMEOUT_MS) && (ack.type == TYPE_ACK_IN) && (ack.id == seq);
-        }
-        if (!is_acked) {
+        (void)send_frame(TYPE_DATA_OUT, seq, p_chunk, got, osal::WAIT_FOREVER);
+        if (!wait_ack(seq, PULL_ACK_TIMEOUT_MS)) {
             is_ok = false;
             break;
         }
@@ -565,6 +600,36 @@ void cmd_uninstall(uint8_t id, const char* p_id)
 
 // ---- Log ----
 /** @brief In lại lịch sử log (từng dòng một khung TEXT). */
+/** @brief dmesg -p: log của lần chạy trước (vùng noinit), từng dòng. */
+void cmd_dmesg_previous(uint8_t id)
+{
+    size_t len = 0U;
+    const char* const p_text = log_history::previous(len);
+    if (p_text == nullptr) {
+        send_resp(id, true, "no previous log");
+        return;
+    }
+    char line[LOG_CHUNK + 1U];
+    size_t used = 0U;
+    for (size_t index = 0U; index < len; ++index) {
+        const char ch = p_text[index];
+        if ((ch == '\n') || (used == LOG_CHUNK)) {
+            line[used] = '\0';
+            send_text(id, line);
+            used = 0U;
+            if (ch == '\n') {
+                continue;
+            }
+        }
+        line[used++] = ch;
+    }
+    if (used > 0U) {
+        line[used] = '\0';
+        send_text(id, line);
+    }
+    send_resp(id, true, nullptr);
+}
+
 void cmd_dmesg(uint8_t id)
 {
     bridge_for_each_log_line([](const char* p_line, void* p_ctx) {
@@ -724,7 +789,11 @@ size_t split_args(char* p_line, char* p_args[], size_t max_args)
 
 void on_command(const Frame& frame)
 {
-    char line[MAX_DATA + 1U];
+    if (frame.len > CMD_LINE_MAX) {
+        send_resp(frame.id, false, "command too long");
+        return;
+    }
+    char line[CMD_LINE_MAX + 1U];
     (void)std::memcpy(line, frame.p_data, frame.len);
     line[frame.len] = '\0';
     char* args[CMD_ARGS_MAX] = {};
@@ -746,6 +815,8 @@ void on_command(const Frame& frame)
         cmd_push(id, p_arg1, p_arg2);
     } else if (std::strcmp(p_cmd, "pull") == 0) {
         cmd_pull(id, p_arg1);
+    } else if ((std::strcmp(p_cmd, "dmesg") == 0) && (p_arg1 != nullptr) && (std::strcmp(p_arg1, "-p") == 0)) {
+        cmd_dmesg_previous(id);
     } else if (std::strcmp(p_cmd, "dmesg") == 0) {
         cmd_dmesg(id);
     } else if (std::strcmp(p_cmd, "loglevel") == 0) {
@@ -779,6 +850,8 @@ void on_command(const Frame& frame)
         s_p_devices->p_system->restart();
     } else if (bridge_fs_command(id, argc, args, *s_p_devices)) {
         // Lệnh filesystem (bridge_fs.cpp) – thay ls / mkdir / rm cũ.
+    } else if (bridge_mirror_command(id, argc, args, *s_p_devices)) {
+        // Phản chiếu màn hình qua USB (bridge_mirror.cpp).
     } else if (bridge_input_command(id, argc, args)) {
         // Chạm giả (bridge_input.cpp).
     } else if (bridge_store_command(id, argc, args)) {
@@ -798,9 +871,9 @@ void on_command(const Frame& frame)
 // Nhận khung
 // ============================================================================
 /** @brief Xử lý một khối byte giữa hai byte 0: giải COBS, kiểm CRC. */
-bool decode_line(Frame& frame)
+bool decode_line(const RxState& rx, Frame& frame)
 {
-    const size_t len = codec::cobs_decode(s_rx_line, s_rx_len, s_rx_payload, sizeof(s_rx_payload));
+    const size_t len = codec::cobs_decode(rx.line, rx.len, s_rx_payload, sizeof(s_rx_payload));
     if (len < (HEADER_BYTES + CRC_BYTES)) {
         return false;
     }
@@ -813,38 +886,73 @@ bool decode_line(Frame& frame)
     return true;
 }
 
-uint8_t s_rx_chunk[READ_CHUNK];
-size_t s_rx_chunk_len = 0U;
-size_t s_rx_chunk_pos = 0U;
+/** @brief Tách khung từ phần byte đã đọc của một cổng; true nếu ra một khung hợp lệ. */
+bool take_frame(RxState& rx, Frame& frame)
+{
+    while (rx.chunk_pos < rx.chunk_len) {
+        const uint8_t byte = rx.chunk[rx.chunk_pos++];
+        if (byte != FRAME_DELIMITER) {
+            if (rx.len < sizeof(rx.line)) {
+                rx.line[rx.len++] = byte;
+            } else {
+                rx.is_overflow = true; // Rác quá dài: bỏ tới byte 0 kế tiếp.
+            }
+            continue;
+        }
+        const bool is_frame = (rx.len > 0U) && !rx.is_overflow && decode_line(rx, frame);
+        rx.len = 0U;
+        rx.is_overflow = false;
+        if (is_frame) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @brief Khung hợp lệ đầu tiên từ một cổng: phiên (và mọi khung gửi đi) chuyển sang cổng đó. */
+void claim_session(hal::IDebugPort* p_port)
+{
+    s_last_rx_ms = osal::tick_ms();
+    const bool is_new = !s_is_session || (p_port != s_p_port);
+    if (is_new) {
+        osal::LockGuard guard(tx_mutex()); // Không đổi cổng giữa lúc một khung đang ghi.
+        s_p_port = p_port;
+        bridge_fs_begin_session(*s_p_devices); // Phiên mới: thư mục hiện tại về "/".
+    }
+    s_is_session = true;
+}
 
 bool read_frame(Frame& frame, uint32_t timeout_ms)
 {
     const uint32_t start = osal::tick_ms();
     do {
-        while (s_rx_chunk_pos < s_rx_chunk_len) {
-            const uint8_t byte = s_rx_chunk[s_rx_chunk_pos++];
-            if (byte != FRAME_DELIMITER) {
-                if (s_rx_len < sizeof(s_rx_line)) {
-                    s_rx_line[s_rx_len++] = byte;
-                } else {
-                    s_rx_overflow = true; // Rác quá dài: bỏ tới byte 0 kế tiếp.
-                }
-                continue;
+        bool has_data = false;
+        // Hỏi mọi cổng không chờ: cổng im lặng không được làm chậm cổng đang truyền (USB HS).
+        for (size_t index = 0U; index < s_port_count; ++index) {
+            RxState& rx = s_rx[index];
+            if (take_frame(rx, frame)) {
+                claim_session(s_ports[index]);
+                return true;
             }
-            const bool is_frame = (s_rx_len > 0U) && !s_rx_overflow && decode_line(frame);
-            s_rx_len = 0U;
-            s_rx_overflow = false;
-            if (is_frame) {
-                s_last_rx_ms = osal::tick_ms();
-                if (!s_is_session) {
-                    bridge_fs_begin_session(*s_p_devices); // Phiên mới: thư mục hiện tại về "/".
-                }
-                s_is_session = true;
+            rx.chunk_len = s_ports[index]->read(rx.chunk, sizeof(rx.chunk), 0U);
+            rx.chunk_pos = 0U;
+            has_data = has_data || (rx.chunk_len > 0U);
+            if (take_frame(rx, frame)) {
+                claim_session(s_ports[index]);
                 return true;
             }
         }
-        s_rx_chunk_len = s_p_port->read(s_rx_chunk, sizeof(s_rx_chunk), READ_TIMEOUT_MS);
-        s_rx_chunk_pos = 0U;
+        if (!has_data) {
+            // Rỗng hết: chờ ngắn trên cổng của phiên (byte đến cổng kia vẫn nằm trong bộ đệm driver).
+            const size_t wait_index = ((s_port_count > 1U) && (s_p_port == s_ports[1])) ? 1U : 0U;
+            RxState& rx = s_rx[wait_index];
+            rx.chunk_len = s_ports[wait_index]->read(rx.chunk, sizeof(rx.chunk), IDLE_WAIT_MS);
+            rx.chunk_pos = 0U;
+            if (take_frame(rx, frame)) {
+                claim_session(s_ports[wait_index]);
+                return true;
+            }
+        }
     } while ((osal::tick_ms() - start) < timeout_ms);
     return false;
 }
@@ -853,15 +961,15 @@ void bridge_task(void* p_arg)
 {
     (void)p_arg;
     char hello[TEXT_BUF_LEN];
-    (void)std::snprintf(hello, sizeof(hello), "gach-bridge %u %s", static_cast<unsigned>(PROTOCOL_VERSION),
-                        s_p_devices->p_board_name);
     // Không phát gì cho tới khi máy tính lên tiếng: idf.py monitor vẫn chỉ thấy log chữ thô.
     for (;;) {
         Frame frame{};
+        bridge_input_poll();
         if (!read_frame(frame, READ_TIMEOUT_MS)) {
             if (s_is_session && ((osal::tick_ms() - s_last_rx_ms) > SESSION_TIMEOUT_MS)) {
                 s_is_session = false; // Máy tính đã ngắt: log về dạng chữ thô.
                 close_push();
+                bridge_mirror_stop();
             }
             continue;
         }
@@ -873,6 +981,10 @@ void bridge_task(void* p_arg)
             on_push_data(frame);
             break;
         case TYPE_PING:
+            // mtu theo cổng vừa gửi PING (phiên có thể chuyển giữa UART và USB).
+            (void)std::snprintf(hello, sizeof(hello), "gach-bridge %u %s mtu=%u",
+                                static_cast<unsigned>(PROTOCOL_VERSION), s_p_devices->p_board_name,
+                                static_cast<unsigned>(port_max_data()));
             (void)send_frame(TYPE_HELLO, frame.id, reinterpret_cast<const uint8_t*>(hello), std::strlen(hello),
                              osal::WAIT_FOREVER);
             break;
@@ -898,6 +1010,15 @@ common::Status bridge_start(const hal::Devices& devices)
     }
     s_p_devices = &devices;
     s_p_port = devices.p_debug_port;
+    s_ports[s_port_count++] = devices.p_debug_port;
+    if (devices.p_debug_port_alt != nullptr) {
+        const common::Status alt_status = devices.p_debug_port_alt->init();
+        if (common::is_ok(alt_status)) {
+            s_ports[s_port_count++] = devices.p_debug_port_alt;
+        } else {
+            LOGW("bridge", "second debug port unavailable (status=%u)", static_cast<unsigned>(alt_status));
+        }
+    }
     status = osal::task_create(osal::TaskConfig{"gach_bridge", TASK_STACK_BYTES, TASK_PRIORITY, TASK_CORE},
                                &bridge_task, nullptr);
     s_is_running = common::is_ok(status);
@@ -926,7 +1047,7 @@ bool bridge_run_on_ui(UiFn fn, void* p_ctx)
 
 void bridge_for_each_log_line(LineFn fn, void* p_ctx)
 {
-    constexpr size_t CHUNK = MAX_DATA; // >= dòng log dài nhất (256 B kể cả '\n'): mỗi dòng đi trọn một lần gọi.
+    constexpr size_t CHUNK = LOG_CHUNK; // Mỗi dòng log đi trọn một lần gọi.
     char chunk[CHUNK + 1U];
     uint32_t pos = 0U;
     const uint32_t end = log_history::total(); // Log phát sinh trong lúc duyệt không làm vòng lặp kéo dài mãi.
@@ -969,9 +1090,34 @@ void bridge_resp(uint8_t id, bool is_ok, const char* p_text)
     send_resp(id, is_ok, p_text);
 }
 
+bool bridge_send(uint8_t type, uint8_t id, const uint8_t* p_data, size_t len, uint32_t lock_timeout_ms)
+{
+    return send_frame(type, id, p_data, len, lock_timeout_ms);
+}
+
+size_t bridge_max_data()
+{
+    return port_max_data();
+}
+
+bool bridge_wait_ack(uint8_t id, uint32_t timeout_ms)
+{
+    return wait_ack(id, timeout_ms);
+}
+
 void log_history_append(const char* p_text, size_t len)
 {
     log_history::append(p_text, len);
+}
+
+void log_history_set_persist(char* p_buf, size_t capacity)
+{
+    log_history::set_persist(p_buf, capacity);
+}
+
+bool bridge_session_on_primary()
+{
+    return s_is_running && s_is_session && (s_port_count > 0U) && (s_p_port == s_ports[0]);
 }
 
 bool bridge_log(const char* p_text, size_t len)
@@ -979,8 +1125,9 @@ bool bridge_log(const char* p_text, size_t len)
     if (!s_is_running || !s_is_session) {
         return false; // Không có máy tính: người gọi in chữ thô như bình thường.
     }
-    for (size_t offset = 0U; offset < len; offset += MAX_DATA) {
-        const size_t chunk = ((len - offset) < MAX_DATA) ? (len - offset) : MAX_DATA;
+    const size_t max_data = port_max_data();
+    for (size_t offset = 0U; offset < len; offset += max_data) {
+        const size_t chunk = ((len - offset) < max_data) ? (len - offset) : max_data;
         if (!send_frame(TYPE_LOG, 0U, reinterpret_cast<const uint8_t*>(&p_text[offset]), chunk, LOG_LOCK_TIMEOUT_MS)) {
             return true; // Bận (gọi lồng từ trong đường ghi): bỏ dòng log thay vì làm hỏng khung.
         }

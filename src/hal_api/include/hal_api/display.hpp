@@ -31,6 +31,14 @@ enum class PixelFormat : uint8_t {
  */
 using FlushDoneCallback = void (*)(void* p_ctx);
 
+/** @brief Framebuffer đang quét ra panel (chỉ đọc) – để nén/phản chiếu màn hình mà không copy. */
+struct ScanoutView {
+    const uint16_t* p_pixels; /**< RGB565 byte thấp trước, hàng liền nhau (stride = width). */
+    uint16_t width;           /**< Kích thước vật lý (hướng gốc của panel). */
+    uint16_t height;
+    uint16_t rotate_cw_deg;   /**< Xoay ảnh vật lý theo chiều kim đồng hồ bao nhiêu độ để ra hướng logic. */
+};
+
 /** @brief Màn hình đồ họa. Tầng framework chỉ giao tiếp qua interface này. */
 class IDisplay {
 public:
@@ -87,6 +95,17 @@ public:
         (void)row;
         (void)scale;
         (void)p_out;
+        return common::Status::ERR_NOT_SUPPORTED;
+    }
+
+    /**
+     * @brief Framebuffer đang hiển thị, đọc trực tiếp (VD nén JPEG phản chiếu màn hình).
+     * @note Nội dung có thể đang được ghi bởi lần flush kế tiếp: người đọc tự đồng bộ (fw::is_flush_idle()).
+     * @return ERR_NOT_SUPPORTED nếu không có framebuffer đọc được (panel SPI...).
+     */
+    virtual common::Status scanout(ScanoutView& out) const
+    {
+        (void)out;
         return common::Status::ERR_NOT_SUPPORTED;
     }
 };

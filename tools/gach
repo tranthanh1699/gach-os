@@ -32,12 +32,18 @@ Giao thức: docs/debug_bridge.md – khung 0x00 | COBS(type id data crc16_le) |
 from __future__ import annotations
 
 import argparse
+import contextlib
+import binascii
 import hashlib
 import json
 import os
 import shutil
+import socket
+import socketserver
+import struct
 import subprocess
 import queue
+import re
 import select
 import sys
 import termios
@@ -49,6 +55,7 @@ from pathlib import Path
 # ---- Giao thức (khớp src/runtime/src/debug_bridge.cpp) ----
 TYPE_CMD, TYPE_DATA_IN, TYPE_ACK_IN, TYPE_PING = 0x01, 0x02, 0x03, 0x04
 TYPE_RESP, TYPE_DATA_OUT, TYPE_ACK_OUT, TYPE_LOG, TYPE_HELLO, TYPE_TEXT = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
+TYPE_VIDEO = 0x87
 MAX_DATA = 256
 BAUD = termios.B115200
 PING_PERIOD_S = 1.0
@@ -59,31 +66,25 @@ CONNECT_TIMEOUT_S = 3.0
 
 
 def crc16(data: bytes) -> int:
-    """CRC-16/CCITT-FALSE."""
-    crc = 0xFFFF
-    for byte in data:
-        crc ^= byte << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) if crc & 0x8000 else (crc << 1)
-            crc &= 0xFFFF
-    return crc
+    """CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) – binascii chạy bằng C, đủ nhanh cho luồng hình."""
+    return binascii.crc_hqx(data, 0xFFFF)
 
 
 def cobs_encode(data: bytes) -> bytes:
-    out = bytearray([0])
-    code_pos, code = 0, 1
-    for index, byte in enumerate(data):
-        if byte:
-            out.append(byte)
-            code += 1
-        if not byte or code == 0xFF:
-            out[code_pos] = code
-            code = 1
-            code_pos = len(out)
-            if not byte or index + 1 < len(data):
-                out.append(0)
-    if code_pos < len(out):
-        out[code_pos] = code
+    """COBS theo từng đoạn (không lặp từng byte); khớp frame_codec.hpp, kể cả khối 254 byte ở cuối không kèm 0x01."""
+    out = bytearray()
+    segments = data.split(b"\x00")
+    for index, segment in enumerate(segments):
+        is_last = index == len(segments) - 1
+        pos = 0
+        while len(segment) - pos >= 254:
+            out.append(0xFF)
+            out += segment[pos:pos + 254]
+            pos += 254
+        if is_last and segment and pos == len(segment):
+            break  # Khối đầy kết thúc dữ liệu: không còn ô mã nào (giống board).
+        out.append(len(segment) - pos + 1)
+        out += segment[pos:]
     return bytes(out)
 
 
@@ -118,35 +119,134 @@ def decode_frame(chunk: bytes) -> tuple[int, int, bytes] | None:
     return body[0], body[1], body[2:]
 
 
-class Link:
-    """Cổng serial + luồng đọc tách khung / chữ thô."""
+# ---- Khung chỉ dùng giữa tool và gach server (không bao giờ xuống board) ----
+TYPE_HOST_LOCK, TYPE_HOST_UNLOCK, TYPE_HOST_SUB_LOG, TYPE_HOST_SUB_VIDEO = 0x10, 0x11, 0x12, 0x13
+TYPE_HOST_GRANTED, TYPE_HOST_ERROR = 0x90, 0x91
+HOST_TYPES = (TYPE_HOST_LOCK, TYPE_HOST_UNLOCK, TYPE_HOST_SUB_LOG, TYPE_HOST_SUB_VIDEO, TYPE_HOST_GRANTED,
+              TYPE_HOST_ERROR)
+SERVER_ADDRESS = ("127.0.0.1", 5039)
+SERVER_START_TIMEOUT_S = 3.0
+LOCK_TIMEOUT_S = 120.0       # Chờ tới lượt dùng kênh lệnh (client khác đang push file lớn...).
+REOPEN_PERIOD_S = 1.0
 
-    def __init__(self, port: str, show_raw: bool = False):
-        # Không đụng DTR/RTS: mạch auto-reset trên board không bị kích (mở cổng không làm board khởi động lại).
-        self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY)
-        attrs = termios.tcgetattr(self.fd)
+
+class SerialPort:
+    """Cổng serial thô (UART qua CH340 hoặc CDC-ACM). Không đụng DTR/RTS: mở cổng không làm board khởi động lại."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
         tty.setraw(self.fd)
         attrs = termios.tcgetattr(self.fd)
-        attrs[2] &= ~termios.HUPCL          # Đóng cổng không hạ DTR.
+        if "ttyACM" not in path and "usbmodem" not in path:
+            attrs[2] &= ~termios.HUPCL      # UART/CH340: đóng cổng không hạ DTR (DTR nối mạch auto-reset).
         attrs[4] = attrs[5] = BAUD
         termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
         termios.tcflush(self.fd, termios.TCIFLUSH)
+
+    def read(self, timeout: float) -> bytes:
+        """Trả b"" khi hết giờ; OSError khi cổng mất."""
+        ready, _, _ = select.select([self.fd], [], [], timeout)
+        if not ready:
+            return b""
+        data = os.read(self.fd, 65536)
+        if not data:
+            raise OSError("port closed")
+        return data
+
+    def write(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(self.fd, view):]
+
+    def close(self) -> None:
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+class TcpPort:
+    """Kết nối tới gach server (cùng định dạng khung như trên cổng serial)."""
+
+    def __init__(self, address: tuple[str, int]):
+        self.sock = socket.create_connection(address, timeout=SERVER_START_TIMEOUT_S)
+        self.sock.settimeout(None)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def read(self, timeout: float) -> bytes:
+        ready, _, _ = select.select([self.sock], [], [], timeout)
+        if not ready:
+            return b""
+        data = self.sock.recv(65536)
+        if not data:
+            raise OSError("server closed")
+        return data
+
+    def write(self, data: bytes) -> None:
+        self.sock.sendall(data)
+
+    def close(self) -> None:
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+class FrameSplitter:
+    """Tách luồng byte thành các khối giữa hai byte 0 (bytes.split chạy bằng C)."""
+
+    def __init__(self):
+        self.buf = b""
+
+    def feed(self, data: bytes) -> list[bytes]:
+        *chunks, self.buf = (self.buf + data).split(b"\x00")
+        return [chunk for chunk in chunks if chunk]
+
+
+class Link:
+    """Kênh tới board: trực tiếp qua cổng serial, hoặc qua gach server (TCP)."""
+
+    def __init__(self, transport, show_raw: bool = False):
+        self.transport = transport
+        self.via_server = isinstance(transport, TcpPort)
         self.frames: queue.Queue = queue.Queue()
         self.show_raw = show_raw
-        self.log_sink = None                 # callable(str) khi đang logcat
+        self._log_sink = None                # callable(str) khi đang logcat
+        self.video_sink = None               # callable(id, data) khi đang mirror
         self.next_id = 1
+        self.mtu = MAX_DATA
         self.alive = True
         self.write_lock = threading.Lock()
+        self._depth = 0                      # Độ sâu transaction lồng nhau (chỉ khóa server một lần).
+        self.error: str | None = None
         threading.Thread(target=self._reader, daemon=True).start()
-        threading.Thread(target=self._pinger, daemon=True).start()
+        if not self.via_server:
+            threading.Thread(target=self._pinger, daemon=True).start()
+
+    @property
+    def log_sink(self):
+        return self._log_sink
+
+    @log_sink.setter
+    def log_sink(self, sink) -> None:
+        if sink is not None and self._log_sink is None and self.via_server:
+            self.send(TYPE_HOST_SUB_LOG, 0)
+        self._log_sink = sink
+
+    def subscribe_video(self) -> None:
+        if self.via_server:
+            self.send(TYPE_HOST_SUB_VIDEO, 0)
 
     def close(self) -> None:
         self.alive = False
-        os.close(self.fd)
+        self.transport.close()
 
     def send(self, ftype: int, fid: int, data: bytes = b"") -> None:
+        frame = encode_frame(ftype, fid, data)
         with self.write_lock:
-            os.write(self.fd, encode_frame(ftype, fid, data))
+            self.transport.write(frame)
 
     def new_id(self) -> int:
         self.next_id = (self.next_id % 255) + 1
@@ -161,37 +261,37 @@ class Link:
             time.sleep(PING_PERIOD_S)
 
     def _reader(self) -> None:
-        buf = bytearray()
+        splitter = FrameSplitter()
         while self.alive:
             try:
-                ready, _, _ = select.select([self.fd], [], [], 0.2)
-                if not ready:
-                    continue
-                data = os.read(self.fd, 4096)
+                data = self.transport.read(0.2)
             except OSError:
+                self.error = "connection lost"
+                self.frames.put((TYPE_HOST_ERROR, 0, b"connection lost"))
                 return
-            for byte in data:
-                if byte != 0:
-                    buf.append(byte)
-                    continue
-                if buf:
-                    self._dispatch(bytes(buf))
-                    buf.clear()
+            for chunk in splitter.feed(data):
+                self._dispatch(chunk)
 
     def _dispatch(self, chunk: bytes) -> None:
         frame = decode_frame(chunk)
         if frame is None:
             text = chunk.decode("utf-8", "replace")
-            if self.log_sink:
-                self.log_sink(text)
+            if self._log_sink:
+                self._log_sink(text)
             elif self.show_raw:
                 sys.stderr.write(text)
             return
-        ftype, fid, data = frame
+        ftype, _, data = frame
         if ftype == TYPE_LOG:
-            if self.log_sink:
-                self.log_sink(data.decode("utf-8", "replace"))
+            if self._log_sink:
+                self._log_sink(data.decode("utf-8", "replace"))
             return
+        if ftype == TYPE_VIDEO:
+            if self.video_sink:
+                self.video_sink(frame[1], data)
+            return
+        if ftype == TYPE_HOST_ERROR:
+            self.error = data.decode("utf-8", "replace")
         self.frames.put(frame)
 
     def wait(self, accept, timeout: float) -> tuple[int, int, bytes] | None:
@@ -205,24 +305,57 @@ class Link:
                 return frame
         return None
 
+    @contextlib.contextmanager
+    def transaction(self):
+        """Giữ kênh lệnh của server trong suốt một giao dịch (CMD ... RESP, kể cả DATA/ACK). Trực tiếp: không làm gì."""
+        if not self.via_server or self._depth > 0:
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+            return
+        self.send(TYPE_HOST_LOCK, 0)
+        if self.wait(lambda f: f[0] in (TYPE_HOST_GRANTED, TYPE_HOST_ERROR), LOCK_TIMEOUT_S) is None:
+            raise SystemExit("gach: server busy (timeout waiting for the command channel)")
+        self._depth = 1
+        try:
+            yield
+        finally:
+            self._depth = 0
+            try:
+                self.send(TYPE_HOST_UNLOCK, 0)
+            except OSError:
+                pass
+
     def connect(self) -> str:
         fid = self.new_id()
         self.send(TYPE_PING, fid)
-        frame = self.wait(lambda f: f[0] == TYPE_HELLO, CONNECT_TIMEOUT_S)
-        if frame is None:
-            raise SystemExit("gach: no response from device (firmware has the debug bridge? right port?)")
-        return frame[2].decode("utf-8", "replace")
+        frame = self.wait(lambda f: f[0] in (TYPE_HELLO, TYPE_HOST_ERROR), CONNECT_TIMEOUT_S)
+        if frame is None or frame[0] == TYPE_HOST_ERROR:
+            reason = frame[2].decode("utf-8", "replace") if frame else "no response"
+            raise SystemExit(f"gach: no response from device ({reason}; firmware has the debug bridge? right port?)")
+        hello = frame[2].decode("utf-8", "replace")
+        self.mtu = parse_hello(hello)[2]
+        return hello
 
     def command(self, line: str, on_text=print, timeout: float = RESP_TIMEOUT_S) -> tuple[bool, str]:
         """Gửi lệnh, in các dòng TEXT, trả (ok, chữ của RESP)."""
+        with self.transaction():
+            return self._command(line, on_text, timeout)
+
+    def _command(self, line: str, on_text, timeout: float) -> tuple[bool, str]:
         fid = self.new_id()
         self.send(TYPE_CMD, fid, line.encode())
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            frame = self.wait(lambda f: f[1] == fid and f[0] in (TYPE_TEXT, TYPE_RESP), deadline - time.monotonic())
+            frame = self.wait(lambda f: (f[1] == fid and f[0] in (TYPE_TEXT, TYPE_RESP)) or f[0] == TYPE_HOST_ERROR,
+                              deadline - time.monotonic())
             if frame is None:
                 break
             ftype, _, data = frame
+            if ftype == TYPE_HOST_ERROR:
+                return False, data.decode("utf-8", "replace")
             if ftype == TYPE_TEXT:
                 on_text(data.decode("utf-8", "replace"))
             else:
@@ -230,15 +363,18 @@ class Link:
         return False, "timeout waiting for device"
 
     def push(self, local: Path, remote: str) -> tuple[bool, str]:
+        with self.transaction():
+            return self._push(local, remote)
+
+    def _push(self, local: Path, remote: str) -> tuple[bool, str]:
         data = local.read_bytes()
-        ok, msg = self.command(f"push {remote} {len(data)}", timeout=5.0)
+        ok, msg = self._command(f"push {remote} {len(data)}", print, 5.0)
         if not ok:
             return ok, msg
-        start_id = None
-        for offset in range(0, len(data), MAX_DATA):
-            chunk = data[offset:offset + MAX_DATA]
+        chunk_size = self.mtu
+        for offset in range(0, len(data), chunk_size):
+            chunk = data[offset:offset + chunk_size]
             fid = self.new_id()
-            start_id = start_id or fid
             for _ in range(ACK_RETRIES):
                 self.send(TYPE_DATA_IN, fid, chunk)
                 ack = self.wait(lambda f, i=fid: f[0] == TYPE_ACK_OUT and f[1] == i, ACK_TIMEOUT_S)
@@ -248,7 +384,7 @@ class Link:
                 return False, "no ack from device"
             if ack[2][:1] != b"\x00":
                 return False, "device write failed"
-            done = min(offset + MAX_DATA, len(data))
+            done = min(offset + chunk_size, len(data))
             if sys.stderr.isatty():
                 sys.stderr.write(f"\r  {local.name}: {done}/{len(data)} B")
         if sys.stderr.isatty():
@@ -259,9 +395,14 @@ class Link:
         return (final is not None and final[2][:1] == b"\x00"), (final[2][1:].decode() if final else "no final response")
 
     def pull(self, remote: str) -> tuple[bool, bytes]:
-        ok, msg = self.command(f"pull {remote}", timeout=5.0)
-        if not ok:
-            raise SystemExit(f"gach: {msg}")
+        with self.transaction():
+            ok, msg = self._command(f"pull {remote}", print, 5.0)
+            if not ok:
+                raise SystemExit(f"gach: {msg}")
+            return self.receive_data()
+
+    def receive_data(self) -> tuple[bool, bytes]:
+        """Nhận chuỗi DATA_OUT (ACK từng đoạn) tới đoạn rỗng. Gọi trong transaction."""
         out = bytearray()
         while True:
             frame = self.wait(lambda f: f[0] == TYPE_DATA_OUT, ACK_TIMEOUT_S * ACK_RETRIES)
@@ -274,9 +415,313 @@ class Link:
             out += data
 
 
+def parse_hello(text: str) -> tuple[int, str, int]:
+    """`gach-bridge <version> <board> [mtu=<n>]` -> (version, board, mtu); không có mtu -> 256 (giao thức v1)."""
+    words = text.split()
+    version = int(words[1]) if len(words) > 1 and words[1].isdigit() else 0
+    board = words[2] if len(words) > 2 else "?"
+    mtu = MAX_DATA
+    for word in words[3:]:
+        if word.startswith("mtu=") and word[4:].isdigit():
+            mtu = int(word[4:])
+    return version, board, mtu
+
+
+# ============================================================================
+# gach server: một tiến trình giữ cổng, ghép nhiều client (như adb server)
+# ============================================================================
+class _Client:
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self.lock = threading.Lock()
+        self.wants_log = False
+        self.wants_video = False
+
+    def send_raw(self, data: bytes) -> None:
+        with self.lock:
+            try:
+                self.sock.sendall(data)
+            except OSError:
+                pass
+
+
+class Server:
+    """Giữ cổng serial; chuyển khung giữa board và các client TCP.
+
+    - Kênh lệnh: một client tại một thời điểm (LOCK/UNLOCK, hàng đợi FIFO); khung trả lời của board
+      (TEXT/RESP/DATA/ACK) đi về client đang giữ kênh.
+    - LOG / chữ thô -> mọi client đăng ký log; VIDEO -> mọi client đăng ký hình.
+    - PING board mỗi giây khi có client; HELLO được lưu lại và trả ngay cho client.
+    """
+
+    def __init__(self, port_resolver, listen: tuple[str, int] = SERVER_ADDRESS):
+        self.port_resolver = port_resolver
+        self.port: SerialPort | None = None
+        self.port_lock = threading.Lock()
+        self.clients: list[_Client] = []
+        self.clients_lock = threading.Lock()
+        self.chan = threading.Condition()
+        self.holder: _Client | None = None
+        self.waiting: list[_Client] = []
+        self.hello: bytes | None = None
+        self.hello_waiters: list[tuple[_Client, int]] = []
+        self.open_failed = False             # Đã thử mở cổng và thất bại (trước đó: client chờ, không báo lỗi).
+        self.running = True
+        server = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                server._serve_client(self.request)
+
+        socketserver.ThreadingTCPServer.allow_reuse_address = True
+        self.tcp = socketserver.ThreadingTCPServer(listen, Handler)
+        self.tcp.daemon_threads = True
+        self.address = self.tcp.server_address
+
+    # ---- vòng đời ----
+    def serve_forever(self) -> None:
+        threading.Thread(target=self._board_loop, daemon=True).start()
+        threading.Thread(target=self._pinger, daemon=True).start()
+        self.tcp.serve_forever()
+
+    def shutdown(self) -> None:
+        self.running = False
+        self.tcp.shutdown()
+        self.tcp.server_close()
+        with self.port_lock:
+            if self.port:
+                self.port.close()
+                self.port = None
+
+    # ---- phía board ----
+    def _write_board(self, data: bytes) -> bool:
+        with self.port_lock:
+            if self.port is None:
+                return False
+            try:
+                self.port.write(data)
+                return True
+            except OSError:
+                return False
+
+    def _open_port(self) -> bool:
+        try:
+            port = SerialPort(self.port_resolver())
+        except (OSError, SystemExit):
+            self.open_failed = True
+            with self.clients_lock:
+                waiters, self.hello_waiters = self.hello_waiters, []
+            for client, _ in waiters:
+                client.send_raw(encode_frame(TYPE_HOST_ERROR, 0, b"no device"))
+            return False
+        self.open_failed = False
+        with self.port_lock:
+            self.port = port
+        self._write_board(encode_frame(TYPE_PING, 0))
+        return True
+
+    def _lose_port(self) -> None:
+        with self.port_lock:
+            if self.port:
+                self.port.close()
+            self.port = None
+        self.hello = None
+        self._broadcast(encode_frame(TYPE_HOST_ERROR, 0, b"device lost"), lambda c: True)
+
+    def _board_loop(self) -> None:
+        splitter = FrameSplitter()
+        while self.running:
+            if self.port is None and not self._open_port():
+                time.sleep(REOPEN_PERIOD_S)
+                continue
+            try:
+                data = self.port.read(0.2) if self.port else b""
+            except OSError:
+                self._lose_port()
+                splitter = FrameSplitter()
+                continue
+            for chunk in splitter.feed(data):
+                self._route(chunk)
+
+    def _pinger(self) -> None:
+        while self.running:
+            if self.clients:
+                self._write_board(encode_frame(TYPE_PING, 0))
+            time.sleep(PING_PERIOD_S)
+
+    def _broadcast(self, raw: bytes, accept) -> None:
+        with self.clients_lock:
+            targets = [c for c in self.clients if accept(c)]
+        for client in targets:
+            client.send_raw(raw)
+
+    def _route(self, chunk: bytes) -> None:
+        frame = decode_frame(chunk)
+        if frame is None:  # Chữ thô (bootloader, panic) -> như log.
+            self._broadcast(encode_frame(TYPE_LOG, 0, chunk), lambda c: c.wants_log)
+            return
+        ftype, _, data = frame
+        raw = b"\x00" + chunk + b"\x00"
+        if ftype == TYPE_LOG:
+            self._broadcast(raw, lambda c: c.wants_log)
+        elif ftype == TYPE_VIDEO:
+            self._broadcast(raw, lambda c: c.wants_video)
+        elif ftype == TYPE_HELLO:
+            self.hello = data
+            with self.clients_lock:
+                waiters, self.hello_waiters = self.hello_waiters, []
+            for client, fid in waiters:
+                client.send_raw(encode_frame(TYPE_HELLO, fid, data))
+        else:
+            holder = self.holder
+            if holder is not None:
+                holder.send_raw(raw)
+
+    # ---- phía client ----
+    def _acquire(self, client: _Client) -> None:
+        with self.chan:
+            if self.holder is client:
+                return
+            self.waiting.append(client)
+            while self.holder is not None or self.waiting[0] is not client:
+                self.chan.wait()
+            self.waiting.pop(0)
+            self.holder = client
+
+    def _release(self, client: _Client) -> None:
+        with self.chan:
+            if client in self.waiting:
+                self.waiting.remove(client)
+            if self.holder is client:
+                self.holder = None
+            self.chan.notify_all()
+
+    def _serve_client(self, sock: socket.socket) -> None:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        client = _Client(sock)
+        with self.clients_lock:
+            self.clients.append(client)
+        splitter = FrameSplitter()
+        try:
+            while self.running:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                for chunk in splitter.feed(data):
+                    frame = decode_frame(chunk)
+                    if frame is not None:
+                        self._on_client_frame(client, chunk, frame)
+        except OSError:
+            pass
+        finally:
+            with self.clients_lock:
+                self.clients.remove(client)
+                self.hello_waiters = [(c, i) for c, i in self.hello_waiters if c is not client]
+            self._release(client)
+
+    def _on_client_frame(self, client: _Client, chunk: bytes, frame: tuple[int, int, bytes]) -> None:
+        ftype, fid, data = frame
+        if ftype == TYPE_HOST_LOCK:
+            self._acquire(client)
+            client.send_raw(encode_frame(TYPE_HOST_GRANTED, 0))
+        elif ftype == TYPE_HOST_UNLOCK:
+            self._release(client)
+        elif ftype == TYPE_HOST_SUB_LOG:
+            client.wants_log = True
+        elif ftype == TYPE_HOST_SUB_VIDEO:
+            client.wants_video = True
+        elif ftype == TYPE_HOST_ERROR and data == b"shutdown":
+            threading.Thread(target=self.shutdown, daemon=True).start()
+        elif ftype == TYPE_PING:
+            if self.hello is not None:
+                client.send_raw(encode_frame(TYPE_HELLO, fid, self.hello))
+            elif self.port is None and self.open_failed:
+                client.send_raw(encode_frame(TYPE_HOST_ERROR, 0, b"no device"))
+            elif self.port is None:
+                with self.clients_lock:
+                    self.hello_waiters.append((client, fid))  # Cổng sắp mở: HELLO tới khi board trả lời.
+            else:
+                with self.clients_lock:
+                    self.hello_waiters.append((client, fid))
+                self._write_board(encode_frame(TYPE_PING, fid))
+        elif self.holder is client:
+            self._write_board(b"\x00" + chunk + b"\x00")
+        else:
+            client.send_raw(encode_frame(TYPE_HOST_ERROR, 0, b"command channel not locked"))
+
+
+UART_PORT = "/dev/ttyUSB0"           # USB1 (CH340): nạp firmware + bridge dự phòng.
+GACH_USB_PRODUCT = "gach-os"         # Chuỗi product của cổng USB HS (CONFIG_TINYUSB_DESC_PRODUCT_STRING).
+
+
+def find_port(explicit: str | None, sys_tty: Path = Path("/sys/class/tty"), env=os.environ) -> str:
+    """Cổng của board: -p / GACH_PORT nếu có; không thì cổng CDC-ACM có product "gach-os" (USB HS, đọc sysfs –
+    không mở thử cổng lạ, tránh reset thiết bị khác); cuối cùng UART /dev/ttyUSB0."""
+    if explicit:
+        return explicit
+    if env.get("GACH_PORT"):
+        return env["GACH_PORT"]
+    for tty_dir in sorted(sys_tty.glob("ttyACM*")):
+        try:
+            product = (tty_dir / "device").resolve().parent.joinpath("product").read_text().strip()
+        except OSError:
+            continue
+        if product == GACH_USB_PRODUCT:
+            return f"/dev/{tty_dir.name}"
+    return UART_PORT
+
+
+def ensure_server(port: str | None, address: tuple[str, int] = SERVER_ADDRESS) -> tuple[str, int]:
+    """Như adb: dùng server đang chạy, không có thì khởi động nền (port None = server tự tìm cổng mỗi lần nối)."""
+    try:
+        socket.create_connection(address, timeout=0.5).close()
+        return address
+    except OSError:
+        pass
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *(["-p", port] if port else []), "server"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    deadline = time.monotonic() + SERVER_START_TIMEOUT_S
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(address, timeout=0.5).close()
+            return address
+        except OSError:
+            time.sleep(0.1)
+    raise SystemExit("gach: cannot start gach server")
+
+
+def run_server(port: str | None) -> int:
+    try:
+        server = Server(lambda: find_port(port))
+    except OSError as err:
+        print(f"gach: server: cannot listen on {SERVER_ADDRESS[0]}:{SERVER_ADDRESS[1]}: {err}", file=sys.stderr)
+        return 1
+    print(f"gach server on {server.address[0]}:{server.address[1]}, device {port or 'auto'}", file=sys.stderr)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
+    return 0
+
+
+def kill_server() -> int:
+    try:
+        sock = socket.create_connection(SERVER_ADDRESS, timeout=1.0)
+    except OSError:
+        print("gach: server not running", file=sys.stderr)
+        return 0
+    sock.sendall(encode_frame(TYPE_HOST_ERROR, 0, b"shutdown"))
+    sock.close()
+    return 0
+
+
 def open_link(args, show_raw: bool = False) -> Link:
     try:
-        link = Link(args.port, show_raw)
+        if os.environ.get("GACH_NO_SERVER") == "1":
+            link = Link(SerialPort(find_port(args.port)), show_raw)
+        else:
+            link = Link(TcpPort(ensure_server(args.port)), show_raw)
     except OSError as err:
         raise SystemExit(f"gach: cannot open {args.port}: {err}")
     link.connect()
@@ -427,7 +872,6 @@ def do_top(link: Link, rows: str = "") -> int:
 
 # ---- Chẩn đoán (log / trace / event / fault / crash / watchdog / diagnose) ----
 DIAG_COMMANDS = ("log", "trace", "event", "fault", "crash", "watchdog", "diagnose", "store", "screenshot", "input")
-SHOT_REMOTE = "screenshots/shot.gshot"
 TRACE_DUMP_TIMEOUT_S = 120.0  # 8192 bản ghi ~ 160 KB qua 115200 baud ~ 15 s.
 EVENT_POLL_S = 1.0
 CRASH_REMOTE = "crash/coredump.bin"
@@ -583,43 +1027,273 @@ def coredump_decode_command(dump: Path, elf: Path) -> list[str] | None:
             str(elf.relative_to(REPO_DIR))]
 
 
-def gshot_to_png(data: bytes) -> bytes:
-    """Ảnh chụp của board ("GSHT", rộng u16, cao u16, rồi RGB565 byte thấp trước) -> PNG RGB 8-bit."""
+_RGB565_TABLE: list[bytes] | None = None
+
+
+def _rgb565_table() -> list[bytes]:
+    """Bảng tra 65536 giá trị RGB565 -> 3 byte RGB888 (tạo một lần)."""
+    global _RGB565_TABLE
+    if _RGB565_TABLE is None:
+        table = []
+        for value in range(65536):
+            r, g, b = (value >> 11) & 0x1F, (value >> 5) & 0x3F, value & 0x1F
+            table.append(bytes(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2))))
+        _RGB565_TABLE = table
+    return _RGB565_TABLE
+
+
+def rgb565_to_png(width: int, height: int, data: bytes) -> bytes:
+    """Điểm ảnh RGB565 byte thấp trước (từng hàng) -> PNG RGB 8-bit."""
+    import array
     import struct as _struct
     import zlib as _zlib
-    if data[:4] != b"GSHT":
-        raise ValueError("not a gach screenshot")
-    w, h = _struct.unpack("<HH", data[4:8])
-    pixels = data[8:8 + w * h * 2]
-    if len(pixels) != w * h * 2:
-        raise ValueError("truncated screenshot")
-    raw = bytearray()
-    for y in range(h):
-        raw.append(0)
-        row = pixels[y * w * 2:(y + 1) * w * 2]
-        for (v,) in _struct.iter_unpack("<H", row):
-            r, g, b = (v >> 11) & 0x1F, (v >> 5) & 0x3F, v & 0x1F
-            raw += bytes(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)))
+    if len(data) < width * height * 2:
+        raise ValueError(f"screenshot data too short: {len(data)} < {width * height * 2}")
+    pixels = array.array("H", data[:width * height * 2])
+    if sys.byteorder == "big":
+        pixels.byteswap()
+    lookup = _rgb565_table().__getitem__
+    raw = b"".join(b"\x00" + b"".join(map(lookup, pixels[y * width:(y + 1) * width])) for y in range(height))
 
     def chunk(kind: bytes, body: bytes) -> bytes:
         return _struct.pack(">I", len(body)) + kind + body + _struct.pack(">I", _zlib.crc32(kind + body) & 0xFFFFFFFF)
 
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", _struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", _zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", _struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", _zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
 def do_screenshot(link: Link, scale: str, path: str) -> int:
-    ok, msg = link.command(f"screenshot {scale}".strip(), timeout=60.0)
-    if not ok:
-        print(f"error: {msg}", file=sys.stderr)
-        return 1
-    ok, data = link.pull(SHOT_REMOTE)
+    with link.transaction():
+        ok, msg = link.command(f"screenshot {scale}".strip(), timeout=10.0)
+        if not ok:
+            print(f"error: {msg}", file=sys.stderr)
+            return 1
+        ok, data = link.receive_data()
     if not ok:
         print("error: transfer aborted", file=sys.stderr)
         return 1
-    Path(path).write_bytes(gshot_to_png(data))
-    print(f"{path} ({msg.split()[-1]})")
+    width, height = (int(v) for v in msg.split("x"))
+    Path(path).write_bytes(rgb565_to_png(width, height, data))
+    print(f"{path} ({msg})")
     return 0
+
+# ============================================================================
+# gach mirror: xem + điều khiển màn hình board trong trình duyệt (kiểu scrcpy)
+# ============================================================================
+MIRROR_HTTP_PORT = 8790
+MIRROR_PAGE = Path(__file__).resolve().with_name("gach_mirror.html")
+VIDEO_FIRST_HEADER = struct.Struct("<IHHHI")   # seq w h rot total
+VIDEO_NEXT_HEADER = struct.Struct("<II")       # seq offset
+STREAM_HEADER = struct.Struct("<IHHH")         # gửi trình duyệt: len w h rot
+MIRROR_INPUT_RE = re.compile(r"^(down|move|up) (\d{1,5}) (\d{1,5})$")
+
+
+class VideoAssembler:
+    """Ráp các mảnh VIDEO (id 0 = mảnh đầu, 1 = mảnh tiếp) thành ảnh JPEG; mất mảnh -> bỏ ảnh, đặt need_key."""
+
+    def __init__(self):
+        self.seq: int | None = None
+        self.meta = (0, 0, 0)
+        self.total = 0
+        self.buf = bytearray()
+        self.need_key = False
+
+    def feed(self, part_id: int, data: bytes) -> tuple[int, int, int, bytes] | None:
+        if part_id == 0:
+            if len(data) < VIDEO_FIRST_HEADER.size:
+                return None
+            seq, width, height, rot, total = VIDEO_FIRST_HEADER.unpack_from(data)
+            self.seq, self.meta, self.total = seq, (width, height, rot), total
+            self.buf = bytearray(data[VIDEO_FIRST_HEADER.size:])
+        else:
+            if len(data) < VIDEO_NEXT_HEADER.size:
+                return None
+            seq, offset = VIDEO_NEXT_HEADER.unpack_from(data)
+            if seq != self.seq:
+                return None                       # Mảnh của ảnh đã bỏ (mất mảnh đầu).
+            if offset != len(self.buf):
+                self.seq, self.need_key = None, True
+                return None
+            self.buf += data[VIDEO_NEXT_HEADER.size:]
+        if len(self.buf) < self.total:
+            return None
+        self.seq = None
+        return (*self.meta, bytes(self.buf[:self.total]))
+
+
+class LatestFrame:
+    """Hộp một chỗ: chỉ giữ ảnh mới nhất (client chậm bỏ ảnh cũ, không dồn)."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.item = None
+
+    def put(self, item) -> None:
+        with self.cond:
+            self.item = item
+            self.cond.notify_all()
+
+    def get(self, timeout: float):
+        with self.cond:
+            if self.item is None:
+                self.cond.wait(timeout)
+            item, self.item = self.item, None
+            return item
+
+
+def mirror_input_line(text: str) -> str | None:
+    """Thao tác từ trang web -> lệnh board. Chỉ cho phép chạm / back / home / key (không chạy lệnh tùy ý)."""
+    text = text.strip()
+    if MIRROR_INPUT_RE.match(text):
+        return f"input {text}"
+    if text in ("back", "home"):
+        return text
+    if text == "key":
+        return "mirror key"
+    return None
+
+
+class Mirror:
+    """Nhận VIDEO từ link, phát cho các trang đang xem; hàng đợi thao tác gửi tuần tự xuống board."""
+
+    def __init__(self, link: Link):
+        self.link = link
+        self.assembler = VideoAssembler()
+        self.viewers: list[LatestFrame] = []
+        self.viewers_lock = threading.Lock()
+        self.inputs: queue.Queue = queue.Queue()
+        link.video_sink = self.on_video
+        threading.Thread(target=self._input_worker, daemon=True).start()
+
+    def on_video(self, part_id: int, data: bytes) -> None:
+        image = self.assembler.feed(part_id, data)
+        if self.assembler.need_key:
+            self.assembler.need_key = False
+            self.inputs.put("mirror key")
+        if image is None:
+            return
+        width, height, rot, jpeg = image
+        packet = STREAM_HEADER.pack(len(jpeg), width, height, rot) + jpeg
+        with self.viewers_lock:
+            for viewer in self.viewers:
+                viewer.put(packet)
+
+    def add_viewer(self) -> LatestFrame:
+        viewer = LatestFrame()
+        with self.viewers_lock:
+            self.viewers.append(viewer)
+        self.inputs.put("mirror key")         # Trang mới: gửi ngay ảnh hiện tại.
+        return viewer
+
+    def remove_viewer(self, viewer: LatestFrame) -> None:
+        with self.viewers_lock:
+            self.viewers.remove(viewer)
+
+    def _input_worker(self) -> None:
+        while True:
+            line = self.inputs.get()
+            # Gộp các lần di chuyển liên tiếp: chỉ gửi vị trí mới nhất (chuột nhanh hơn một vòng lệnh).
+            while line.startswith("input move"):
+                try:
+                    following = self.inputs.get_nowait()
+                except queue.Empty:
+                    break
+                if not following.startswith("input move"):
+                    self._send(line)
+                    line = following
+                    break
+                line = following
+            self._send(line)
+
+    def _send(self, line: str) -> None:
+        ok, msg = self.link.command(line, on_text=lambda _t: None, timeout=5.0)
+        if not ok and not line.startswith("mirror key"):
+            print(f"gach mirror: {line}: {msg}", file=sys.stderr)
+
+
+def make_mirror_handler(mirror: Mirror):
+    import http.server
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path in ("/", "/index.html"):
+                body = MIRROR_PAGE.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                viewer = mirror.add_viewer()
+                try:
+                    while True:
+                        packet = viewer.get(timeout=1.0)
+                        if packet is not None:
+                            self.wfile.write(packet)
+                            self.wfile.flush()
+                except OSError:
+                    pass
+                finally:
+                    mirror.remove_viewer(viewer)
+            else:
+                self.send_error(404)
+
+        def do_POST(self) -> None:
+            if self.path != "/input":
+                self.send_error(404)
+                return
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            line = mirror_input_line(self.rfile.read(min(length, 64)).decode("ascii", "replace"))
+            if line is None:
+                self.send_error(400)
+                return
+            mirror.inputs.put(line)
+            self.send_response(204)
+            self.end_headers()
+
+    return Handler
+
+
+def do_mirror(link: Link, fps: int, quality: int, http_port: int, open_browser: bool) -> int:
+    import http.server
+    import signal
+    import webbrowser
+
+    def interrupt(_signum, _frame):
+        raise KeyboardInterrupt
+    # Chạy nền / bị kill: vẫn gửi `mirror stop` (SIGINT có thể bị bỏ qua khi chạy nền từ shell không tương tác).
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    mirror = Mirror(link)
+    link.subscribe_video()
+    ok, msg = link.command(f"mirror start {fps} {quality}")
+    if not ok:
+        print(f"error: {msg}", file=sys.stderr)
+        return 1
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", http_port), make_mirror_handler(mirror))
+    httpd.daemon_threads = True
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    print(f"gach mirror: {msg} -> {url} (Ctrl-C to stop)", file=sys.stderr)
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        link.command("mirror stop", on_text=lambda _t: None, timeout=3.0)
+    return 0
+
 
 
 def run_diag(link: Link, words: list[str]) -> int:
@@ -658,7 +1332,7 @@ def loglevel_command(args: list[str]) -> str | None:
     return " ".join(["loglevel", *args])
 
 
-def split_fs_invocation(argv: list[str], default_port: str) -> tuple[str, list[str]] | None:
+def split_fs_invocation(argv: list[str], default_port: str | None) -> tuple[str | None, list[str]] | None:
     """`gach [-p PORT] <lệnh file> <tham số...>`: trả (port, [lệnh, tham số...]) để chuyển nguyên văn xuống board
     (argparse không cho tham số bắt đầu bằng '-' như `ls -l`, `head -n 3`). None nếu không phải lệnh file."""
     port = default_port
@@ -671,7 +1345,7 @@ def split_fs_invocation(argv: list[str], default_port: str) -> tuple[str, list[s
 
 
 def main() -> int:
-    fs_call = split_fs_invocation(sys.argv[1:], os.environ.get("GACH_PORT", "/dev/ttyUSB0"))
+    fs_call = split_fs_invocation(sys.argv[1:], None)
     if fs_call is not None:
         port, words = fs_call
         link = open_link(argparse.Namespace(port=port))
@@ -683,10 +1357,20 @@ def main() -> int:
             link.close()
 
     parser = argparse.ArgumentParser(prog="gach", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("-p", "--port", default=os.environ.get("GACH_PORT", "/dev/ttyUSB0"))
+    parser.add_argument("-p", "--port", default=None,
+                        help="cổng board (mặc định: GACH_PORT, cổng USB HS 'gach-os', rồi /dev/ttyUSB0)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("info", "mem", "apps", "reboot", "shell", "devices", "home", "back", "dmesg", *SYS_COMMANDS):
+    for name in ("info", "mem", "apps", "reboot", "shell", "devices", "home", "back", *SYS_COMMANDS):
         sub.add_parser(name)
+    sub.add_parser("dmesg", help="lịch sử log (-p: log của lần chạy trước reboot/crash)").add_argument(
+        "-p", "--previous", action="store_true")
+    sub.add_parser("server", help="chạy gach server ở tiền cảnh (bình thường tự khởi động nền)")
+    sub.add_parser("kill-server", help="dừng gach server (nhả cổng serial)")
+    mirror_cmd = sub.add_parser("mirror", help="xem + điều khiển màn hình board trong trình duyệt (cần cổng USB HS)")
+    mirror_cmd.add_argument("--fps", type=int, default=30)
+    mirror_cmd.add_argument("--quality", type=int, default=80)
+    mirror_cmd.add_argument("--http", type=int, default=MIRROR_HTTP_PORT, help="cổng HTTP cục bộ")
+    mirror_cmd.add_argument("--no-browser", action="store_true", help="không tự mở trình duyệt")
     sub.add_parser("top", help="task CPU realtime (Ctrl-C để thoát)").add_argument("rows", nargs="?", default="")
     for name in FS_COMMANDS:
         sub.add_parser(name, help="lệnh file kiểu Linux (xem: gach help files)").add_argument(
@@ -714,12 +1398,18 @@ def main() -> int:
     pull.add_argument("local", nargs="?")
     args = parser.parse_args()
 
+    if args.cmd == "server":
+        return run_server(args.port)
+    if args.cmd == "kill-server":
+        return kill_server()
     link = open_link(args)
     try:
         if args.cmd == "devices":
-            print(f"{args.port}\t{link.connect()}")
+            print(f"{args.port or find_port(None)}\t{link.connect()}")
             return 0
-        if args.cmd in ("info", "mem", "apps", "reboot", "home", "back", "dmesg", *SYS_COMMANDS):
+        if args.cmd == "dmesg":
+            return run_simple(link, "dmesg -p" if args.previous else "dmesg")
+        if args.cmd in ("info", "mem", "apps", "reboot", "home", "back", *SYS_COMMANDS):
             return run_simple(link, args.cmd)
         if args.cmd == "top":
             return do_top(link, args.rows)
@@ -760,6 +1450,8 @@ def main() -> int:
             return do_logcat(link, follow_only=args.follow)
         if args.cmd == "shell":
             return do_shell(link)
+        if args.cmd == "mirror":
+            return do_mirror(link, args.fps, args.quality, args.http, not args.no_browser)
     finally:
         link.close()
     return 1

@@ -8,11 +8,13 @@
 #include "drivers/pwm_backlight.hpp"
 #include "esp32_mcal/esp32_clock.hpp"
 #include "esp32_mcal/esp32_http_client.hpp"
+#include "esp32_mcal/esp32_jpeg_encoder.hpp"
 #include "esp32_mcal/esp32_nvs_store.hpp"
 #include "esp32_mcal/esp32_pwm.hpp"
 #include "esp32_mcal/esp32_sd_filesystem.hpp"
 #include "esp32_mcal/esp32_system.hpp"
 #include "esp32_mcal/esp32_uart_debug_port.hpp"
+#include "esp32_mcal/esp32_usb_cdc_debug_port.hpp"
 #include "esp32_mcal/esp32_wifi.hpp"
 #include "esp_heap_caps.h"
 #include "esp_memory_utils.h"
@@ -33,7 +35,9 @@ esp32_mcal::Esp32NvsStore s_storage;
 esp32_mcal::Esp32Wifi s_wifi;
 esp32_mcal::Esp32Clock s_clock;
 esp32_mcal::Esp32HttpClient s_http;
-esp32_mcal::Esp32UartDebugPort s_debug_port; // Cáp USB-serial: tool `gach` (debug bridge).
+esp32_mcal::Esp32UartDebugPort s_debug_port; // Cáp USB-serial (USB1/CH340): nạp firmware + `gach` dự phòng.
+esp32_mcal::Esp32UsbCdcDebugPort s_usb_debug_port; // Cổng USB HS (USB3): `gach` tốc độ cao + mirror.
+esp32_mcal::Esp32JpegEncoder s_jpeg;                 // JPEG phần cứng: phản chiếu màn hình (`gach mirror`).
 
 // Panel/touch gắn chặt SDK (MIPI-DSI, PPA, esp_lcd_touch) -> hiện thực ở board, không ở drivers/.
 board::Jd9365Display s_display{board::cfg::DISPLAY};
@@ -147,6 +151,12 @@ const Devices& board_init()
 
     ESP_LOGI(TAG, "%s ready (%ux%u, sd=%s, wifi=%s)", BOARD_NAME, static_cast<unsigned>(s_display.width()),
              static_cast<unsigned>(s_display.height()), sd_ok ? "yes" : "no", wifi_ok ? "yes" : "no");
+    s_devices.p_debug_port_alt = &s_usb_debug_port; // init() do bridge gọi (lỗi -> chỉ còn UART).
+    if (common::is_ok(s_jpeg.init(board::cfg::PANEL_WIDTH, board::cfg::PANEL_HEIGHT))) {
+        s_devices.p_image_encoder = &s_jpeg;
+    } else {
+        ESP_LOGW(TAG, "JPEG encoder unavailable: no screen mirroring");
+    }
     return s_devices;
 }
 

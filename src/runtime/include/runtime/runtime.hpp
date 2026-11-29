@@ -198,6 +198,15 @@ const char* last_error();
 common::Status bridge_start(const hal::Devices& devices);
 
 /**
+ * @brief Gắn vùng nhớ giữ qua reset mềm (platform cấp, VD PSRAM noinit) cho log: `gach dmesg -p` đọc log của lần
+ *        chạy trước (trước reboot / panic / watchdog). Gọi đầu app_main, sau khi cài backend log.
+ */
+void log_history_set_persist(char* p_buf, size_t capacity);
+
+/** @return true khi máy tính đang có phiên trên cổng debug chính (UART): log chỉ đi dạng đóng khung ở đó. */
+bool bridge_session_on_primary();
+
+/**
  * @brief Gửi một đoạn log qua bridge (gọi từ hook log của platform, mọi task).
  * @return false nếu không có máy tính đang kết nối -> người gọi tự in log dạng chữ thô.
  */

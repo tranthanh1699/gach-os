@@ -9,6 +9,7 @@
 
 #include "apps/builtin_apps.hpp"
 #include "common/log.hpp"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "framework/system.hpp"
 #include "hal_api/board.hpp"
@@ -16,16 +17,22 @@
 
 namespace {
 constexpr const char* TAG = "main";
+constexpr size_t LOG_PERSIST_BYTES = 32U * 1024U;
+
+/** Log giữ qua reset mềm (panic, watchdog, reboot): PSRAM không bị xóa khi khởi động lại -> `gach dmesg -p`. */
+EXT_RAM_NOINIT_ATTR alignas(4) char s_log_persist[LOG_PERSIST_BYTES];
 constexpr size_t LOG_LINE_MAX = 256U; /**< Hook chạy trên stack của mọi task có log: giữ nhỏ. */
 
 /**
  * @brief Đường ra chung của MỌI dòng log (gach log + ESP_LOG): ghi lịch sử (`gach dmesg`), rồi gửi qua debug bridge
- *        nếu máy tính đang kết nối, không thì in chữ thô ra UART.
+ *        nếu máy tính đang kết nối; UART0 in chữ thô trừ khi phiên đang ở chính UART.
  */
 void emit_line(const char* p_line, size_t len)
 {
     runtime::log_history_append(p_line, len);
-    if (!runtime::bridge_log(p_line, len)) {
+    const bool is_framed = runtime::bridge_log(p_line, len);
+    // UART0 luôn in chữ thô (đường cứu), trừ khi chính nó đang chở phiên (tránh in một dòng hai lần).
+    if (!is_framed || !runtime::bridge_session_on_primary()) {
         (void)std::fwrite(p_line, 1U, len, stdout);
     }
 }
@@ -64,6 +71,7 @@ extern "C" void app_main(void)
     // Log trước tiên: mọi log từ đây (kể cả board init) vào lịch sử `gach dmesg`.
     common::log::set_backend(&log_backend);
     (void)esp_log_set_vprintf(&log_vprintf);
+    runtime::log_history_set_persist(s_log_persist, sizeof(s_log_persist));
     runtime::diag_install();
 
     const hal::Devices& devices = hal::board_init();

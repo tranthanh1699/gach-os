@@ -14,6 +14,7 @@
 #include "hal_api/display.hpp"
 #include "hal_api/filesystem.hpp"
 #include "hal_api/http.hpp"
+#include "hal_api/image_encoder.hpp"
 #include "hal_api/storage.hpp"
 #include "hal_api/system.hpp"
 #include "hal_api/touch.hpp"
@@ -54,6 +55,10 @@ struct Devices {
      * đóng. {nullptr,0} = không hỗ trợ ảnh (app vẫn chạy, ui.image báo lỗi).
      */
     MemoryRegion asset_arena;
+    /** Tùy chọn: cổng debug thứ hai (VD USB High-Speed) – bridge phục vụ cả hai, phiên theo cổng máy tính gọi. */
+    IDebugPort* p_debug_port_alt = nullptr;
+    /** Tùy chọn: bộ nén JPEG (phản chiếu màn hình `gach mirror`). */
+    IImageEncoder* p_image_encoder = nullptr;
 };
 
 /**

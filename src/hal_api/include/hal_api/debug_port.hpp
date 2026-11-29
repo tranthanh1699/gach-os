@@ -33,6 +33,15 @@ public:
      * @brief Ghi toàn bộ dữ liệu. Một lần gọi được ghi liền khối (không bị xen bởi lần ghi khác).
      */
     virtual common::Status write(const uint8_t* p_data, size_t len) = 0;
+
+    /** @return Dữ liệu tối đa (byte) mỗi khung của debug bridge trên cổng này (cổng chậm giữ khung nhỏ). */
+    virtual size_t max_data() const { return DEFAULT_MAX_DATA; }
+
+    /** @return false khi biết chắc không có máy tính mở cổng (VD USB chưa cắm / chưa mở); mặc định true. */
+    virtual bool is_connected() const { return true; }
+
+    /** @brief Dữ liệu mỗi khung mặc định (giao thức v1, UART). */
+    static constexpr size_t DEFAULT_MAX_DATA = 256U;
 };
 
 } // namespace hal

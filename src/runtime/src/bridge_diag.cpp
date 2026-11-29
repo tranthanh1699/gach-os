@@ -389,15 +389,28 @@ void cmd_crash(uint8_t id, const char* p_sub, const char* p_confirm, const hal::
 }
 
 // ============================================================================
-// screenshot [scale]: chụp màn hình ra thẻ SD (tool tải về bằng pull, đổi sang PNG)
+// screenshot [scale]: gửi thẳng các hàng RGB565 (hướng logic, đã thu nhỏ) qua DATA/ACK như pull – không cần thẻ SD.
+// RESP ok "<w>x<h>" rồi các đoạn DATA (mỗi đoạn chờ ACK), đoạn rỗng = hết. Tool đổi sang PNG.
 // ============================================================================
 constexpr uint32_t SHOT_DEFAULT_SCALE = 4U;
 constexpr uint32_t SHOT_MAX_SCALE = 8U;
 constexpr size_t SHOT_MAX_WIDTH = 2048U;
-constexpr const char* SHOT_DIR = "screenshots";
-constexpr const char* SHOT_FILE = "screenshots/shot.gshot";
+constexpr uint32_t SHOT_ACK_TIMEOUT_MS = 2000U;
+constexpr uint8_t TYPE_DATA_OUT = 0x82U;
+constexpr size_t SHOT_CHUNK_MAX = 4096U;
 
 uint16_t s_shot_row[SHOT_MAX_WIDTH];
+uint8_t s_shot_chunk[SHOT_CHUNK_MAX];
+
+/** @brief Gửi một đoạn và chờ ACK; seq tăng dần (quay vòng). */
+bool shot_send(uint8_t& seq, const uint8_t* p_data, size_t len)
+{
+    if (!bridge_send(TYPE_DATA_OUT, seq, p_data, len, osal::WAIT_FOREVER) || !bridge_wait_ack(seq, SHOT_ACK_TIMEOUT_MS)) {
+        return false;
+    }
+    ++seq;
+    return true;
+}
 
 void cmd_screenshot(uint8_t id, const char* p_scale, const hal::Devices& dev)
 {
@@ -407,41 +420,41 @@ void cmd_screenshot(uint8_t id, const char* p_scale, const hal::Devices& dev)
         bridge_resp(id, false, "usage: screenshot [scale 1..8] (default 4)");
         return;
     }
-    if ((dev.p_fs == nullptr) || !dev.p_fs->is_mounted()) {
-        bridge_resp(id, false, "no SD card");
-        return;
-    }
     const uint32_t out_w = dev.p_display->width() / scale;
     const uint32_t out_h = dev.p_display->height() / scale;
     if (out_w > SHOT_MAX_WIDTH) {
         bridge_resp(id, false, "screen too wide");
         return;
     }
-    (void)make_dirs(*dev.p_fs, SHOT_DIR);
-    hal::FileHandle handle{};
-    if (!common::is_ok(dev.p_fs->open(SHOT_FILE, hal::OpenMode::WRITE, handle))) {
-        bridge_resp(id, false, "cannot create /screenshots/shot.gshot");
-        return;
-    }
-    // Header 8 byte: "GSHT", rộng u16, cao u16 (byte thấp trước); rồi các hàng RGB565.
-    const uint8_t header[] = {'G', 'S', 'H', 'T', static_cast<uint8_t>(out_w), static_cast<uint8_t>(out_w >> 8U),
-                              static_cast<uint8_t>(out_h), static_cast<uint8_t>(out_h >> 8U)};
-    common::Status status = dev.p_fs->write(handle, header, sizeof(header));
-    for (uint32_t row = 0U; common::is_ok(status) && (row < out_h); ++row) {
-        status = dev.p_display->read_row_scaled(row, scale, s_shot_row);
-        if (common::is_ok(status)) {
-            status = dev.p_fs->write(handle, reinterpret_cast<const uint8_t*>(s_shot_row), out_w * sizeof(uint16_t));
+    char text[32];
+    (void)std::snprintf(text, sizeof(text), "%ux%u", static_cast<unsigned>(out_w), static_cast<unsigned>(out_h));
+    bridge_resp(id, true, text);
+
+    const size_t chunk_cap = (bridge_max_data() < SHOT_CHUNK_MAX) ? bridge_max_data() : SHOT_CHUNK_MAX;
+    const size_t row_bytes = out_w * sizeof(uint16_t);
+    size_t used = 0U;
+    uint8_t seq = 0U;
+    bool is_ok = true;
+    for (uint32_t row = 0U; is_ok && (row < out_h); ++row) {
+        is_ok = common::is_ok(dev.p_display->read_row_scaled(row, scale, s_shot_row));
+        const auto* const p_row = reinterpret_cast<const uint8_t*>(s_shot_row);
+        for (size_t done = 0U; is_ok && (done < row_bytes);) {
+            const size_t take = ((row_bytes - done) < (chunk_cap - used)) ? (row_bytes - done) : (chunk_cap - used);
+            (void)std::memcpy(&s_shot_chunk[used], &p_row[done], take);
+            used += take;
+            done += take;
+            if (used == chunk_cap) {
+                is_ok = shot_send(seq, s_shot_chunk, used);
+                used = 0U;
+            }
         }
     }
-    dev.p_fs->close(handle);
-    if (!common::is_ok(status)) {
-        (void)unsupported(id, status);
-        return;
+    if (is_ok && (used > 0U)) {
+        is_ok = shot_send(seq, s_shot_chunk, used);
     }
-    char text[64];
-    (void)std::snprintf(text, sizeof(text), "/%s %ux%u", SHOT_FILE, static_cast<unsigned>(out_w),
-                        static_cast<unsigned>(out_h));
-    bridge_resp(id, true, text);
+    if (is_ok) {
+        (void)shot_send(seq, nullptr, 0U); // Đoạn rỗng: hết ảnh.
+    }
 }
 
 // ============================================================================

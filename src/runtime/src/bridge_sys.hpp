@@ -65,11 +65,33 @@ bool bridge_store_command(uint8_t id, size_t argc, char* const p_args[]);
  */
 bool bridge_input_command(uint8_t id, size_t argc, char* const p_args[]);
 
+/** @brief Lệnh `mirror start|stop|key|stat` (bridge_mirror.cpp). @return false nếu không phải lệnh mirror. */
+bool bridge_mirror_command(uint8_t id, size_t argc, char* const p_args[], const hal::Devices& devices);
+
+/** @brief Dừng phản chiếu màn hình (mất phiên / lệnh stop). */
+void bridge_mirror_stop();
+
+/** @brief Việc định kỳ của lệnh input (trả quyền cảm ứng thật sau `input up`). Gọi mỗi vòng của task bridge. */
+void bridge_input_poll();
+
 /** @brief Gửi một dòng kết quả (khung TEXT) của lệnh id. */
 void bridge_text(uint8_t id, const char* p_text);
 
 /** @brief Kết thúc lệnh id (khung RESP). */
 void bridge_resp(uint8_t id, bool is_ok, const char* p_text);
+
+/**
+ * @brief Gửi một khung thô (đóng khung COBS + CRC) qua cổng đang có phiên.
+ * @param[in] lock_timeout_ms Chờ khóa TX tối đa (0 = không chờ, dùng cho luồng hình).
+ * @return false nếu cổng bận / lỗi / len > bridge_max_data().
+ */
+bool bridge_send(uint8_t type, uint8_t id, const uint8_t* p_data, size_t len, uint32_t lock_timeout_ms);
+
+/** @return Dữ liệu tối đa mỗi khung trên cổng đang dùng (UART 256, USB 4096). */
+size_t bridge_max_data();
+
+/** @brief Chờ ACK (khung 0x03) của máy tính cho đoạn id – cơ chế dừng-và-chờ của pull. Chỉ gọi từ task bridge. */
+bool bridge_wait_ack(uint8_t id, uint32_t timeout_ms);
 
 /**
  * @brief Xử lý lệnh introspection.

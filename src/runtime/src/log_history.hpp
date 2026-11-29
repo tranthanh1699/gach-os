@@ -27,6 +27,19 @@ uint32_t total();
  */
 size_t read(uint32_t& pos, char* p_out, size_t max_len);
 
+/**
+ * @brief Gắn vùng nhớ giữ qua reset mềm (noinit, do platform cấp). Nếu vùng còn log hợp lệ của lần chạy trước thì
+ *        chép ra làm "log lần trước", rồi bắt đầu ghi lại từ đầu. Gọi một lần, sớm nhất có thể.
+ */
+void set_persist(char* p_buf, size_t capacity);
+
+/**
+ * @brief Log của lần chạy trước (đã sắp theo thứ tự thời gian).
+ * @param[out] len Số byte.
+ * @return Con trỏ tới dữ liệu (không kết thúc '\0'), nullptr nếu không có.
+ */
+const char* previous(size_t& len);
+
 } // namespace log_history
 } // namespace runtime
 

@@ -13,3 +13,8 @@ dependencies:
     version: "2.13.1"
     rules:
       - if: "target in [esp32p4]"
+  ## Debug bridge qua cổng USB 2.0 High-Speed của ESP32-P4 (CDC-ACM, tool `gach`).
+  espressif/esp_tinyusb:
+    version: "3.0.1"
+    rules:
+      - if: "target in [esp32p4]"

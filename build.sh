@@ -108,6 +108,10 @@ if [[ "${MODE}" == "docker" && -z "${PORT}" && "${ACTION}" =~ ^(flash|monitor|fl
     die "Chạy trong Docker cần chỉ định cổng serial: ./build.sh -p /dev/ttyUSB0 ${ACTION}"
 fi
 [[ -z "${PORT}" || -e "${PORT}" ]] || die "Không thấy cổng ${PORT}. Kiểm tra cáp USB / 'ls /dev/ttyUSB* /dev/ttyACM*'."
+# gach server (debug bridge, kiểu adb server) có thể đang giữ cổng serial: nhả trước khi nạp / monitor.
+if [[ "${ACTION}" =~ ^(flash|monitor|flash-monitor)$ && -x "${REPO_DIR}/tools/gach" ]]; then
+    "${REPO_DIR}/tools/gach" kill-server >/dev/null 2>&1 || true
+fi
 
 PLATFORM="$(find_platform)"
 PLATFORM_SCRIPT="platform/${PLATFORM}/build.sh"

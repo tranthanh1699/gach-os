@@ -70,3 +70,17 @@ ESP_LOGx(...)   ─►  esp_log_set_vprintf hook ──────────�
 - Lõi `src/common/include/common/log.hpp`: header-only, không phụ thuộc RTOS/SDK. Chưa có backend thì bỏ qua log.
 - Backend: `platform/esp32/main/main.cpp` (`log_backend`, `log_vprintf`), cắm ngay đầu `app_main`.
 - Port sang chip khác: viết lại backend (timestamp + đường ra); code trong `src/` không đổi.
+
+## Log của lần chạy trước (`gach dmesg -p`)
+
+- Mọi dòng log được ghi thêm vào một ring 32 KiB trong **PSRAM noinit** (`EXT_RAM_NOINIT_ATTR`,
+  `CONFIG_SPIRAM_ALLOW_NOINIT_SEG_EXTERNAL_MEMORY=y`, `platform/esp32/main/main.cpp`). Vùng này **không bị xóa khi reset
+  mềm**: đã kiểm trên JC8012P4A1C qua `gach reboot` và qua panic (`gach crash test --yes`).
+- Lúc boot, `runtime::log_history_set_persist()` kiểm header (magic `GLOG` + check), chép log cũ ra bộ đệm "lần trước"
+  rồi ghi lại từ đầu. Mất nguồn → header rác → không có log lần trước.
+- `gach dmesg -p` in log đó (kết thúc ở dòng log cuối trước khi reset). Chữ của panic handler (backtrace) không nằm
+  trong ring – xem `gach crash info` / `gach crash dump`.
+- Mỗi lần boot có dòng `I (...) boot: reset=<lý do> boot#=<n>`.
+- Code đang chạy không có `printf` trực tiếp: mọi log đi qua `ESP_LOG`/`LOGx` nên đều có trong `dmesg` và qua USB3.
+  `printf` thêm sau này chỉ ra UART0 (chưa bắt stdout).
+

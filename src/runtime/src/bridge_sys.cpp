@@ -198,7 +198,7 @@ void cmd_sysinfo(uint8_t id, const hal::Devices& dev)
     line(id, "devices    display=%ux%u touch=%s sd=%s debug=%s", static_cast<unsigned>(dev.p_display->width()),
          static_cast<unsigned>(dev.p_display->height()), (dev.p_touch != nullptr) ? "yes" : "no",
          ((dev.p_fs != nullptr) && dev.p_fs->is_mounted()) ? "yes" : "no",
-         (dev.p_debug_port != nullptr) ? "uart" : "no");
+         (dev.p_debug_port_alt != nullptr) ? "uart+usb" : ((dev.p_debug_port != nullptr) ? "uart" : "no"));
     bridge_resp(id, true, nullptr);
 }
 

@@ -4,6 +4,8 @@
  */
 #include "lvgl_port.hpp"
 
+#include <atomic>
+
 #include "framework/config.hpp"
 #include "framework/system.hpp"
 #include "common/trace.hpp"
@@ -29,6 +31,7 @@ uint32_t s_band_lines = 1U; /**< Số dòng một dải vẽ (buffer / chiều r
 volatile int32_t s_flush_area[4] = {0, 0, 0, 0};
 volatile uint32_t s_flush_count = 0U;
 volatile bool s_flush_pending = false;
+std::atomic<uint32_t> s_frame_seq{0U}; /**< Khung đã vẽ xong (đọc từ task mirror trên core khác). */
 volatile uint32_t s_diag_phase_ms = 0U;
 
 void diag_set_phase(uint32_t phase)
@@ -204,6 +207,17 @@ void LvglPort::render_event_cb(lv_event_t* p_event)
     s_perf.render_us += frame_us;
     s_perf.max_frame_us = (frame_us > s_perf.max_frame_us) ? frame_us : s_perf.max_frame_us;
     ++s_perf.frames;
+    s_frame_seq.fetch_add(1U, std::memory_order_release);
+}
+
+uint32_t frame_seq()
+{
+    return s_frame_seq.load(std::memory_order_acquire);
+}
+
+bool is_flush_idle()
+{
+    return !s_flush_pending;
 }
 
 void perf_snapshot(PerfStats& out, bool reset)

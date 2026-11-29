@@ -69,6 +69,15 @@ void ui_diag(UiDiag& out);
  */
 void input_inject(bool is_active, int32_t x, int32_t y, bool is_pressed);
 
+/**
+ * @return Số khung LVGL đã vẽ xong (tăng sau mỗi lần render hoàn tất). Đọc được từ task khác (phản chiếu màn hình:
+ *         chỉ nén khi số này đổi).
+ */
+uint32_t frame_seq();
+
+/** @return true khi không có lần đẩy pixel bất đồng bộ nào đang chạy (framebuffer đang ổn định). */
+bool is_flush_idle();
+
 /** @return App manager toàn cục – dùng để đăng ký app trước khi start(). */
 AppManager& app_manager();
 

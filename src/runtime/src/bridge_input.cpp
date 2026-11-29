@@ -4,6 +4,7 @@
  *
  * Điểm chạm giả đi qua fw::input_inject(): LVGL đọc như cảm ứng thật (cùng đường xử lý nhấn / giữ / cuộn).
  * Tọa độ logic (pixel màn hình). Bước di chuyển mỗi 16 ms (một lần quét touch).
+ * `input down|move|up` không chặn (trả lời ngay): máy tính điều khiển trực tiếp theo chuột (`gach mirror`).
  */
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +54,8 @@ void move(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t ms)
     }
 }
 
+uint32_t s_release_deadline_ms = 0U; /**< Sau `input up`: thời điểm trả quyền cho cảm ứng thật (0 = không chờ). */
+
 void release(int32_t x, int32_t y)
 {
     fw::input_inject(true, x, y, false);
@@ -69,7 +72,14 @@ bool bridge_input_command(uint8_t id, size_t argc, char* const p_args[])
     }
     const char* const p_sub = (argc > 1U) ? p_args[1] : "";
     const auto arg = [argc, p_args](size_t index) { return (index < argc) ? p_args[index] : nullptr; };
-    if ((std::strcmp(p_sub, "tap") == 0) && (argc >= 4U)) {
+    if ((std::strcmp(p_sub, "down") == 0 || std::strcmp(p_sub, "move") == 0) && (argc >= 4U)) {
+        s_release_deadline_ms = 0U;
+        fw::input_inject(true, num(arg(2)), num(arg(3)), true);
+    } else if ((std::strcmp(p_sub, "up") == 0) && (argc >= 4U)) {
+        fw::input_inject(true, num(arg(2)), num(arg(3)), false);
+        s_release_deadline_ms = osal::tick_ms() + RELEASE_MS;
+        s_release_deadline_ms = (s_release_deadline_ms == 0U) ? 1U : s_release_deadline_ms;
+    } else if ((std::strcmp(p_sub, "tap") == 0) && (argc >= 4U)) {
         hold(num(arg(2)), num(arg(3)), TAP_MS);
         release(num(arg(2)), num(arg(3)));
     } else if ((std::strcmp(p_sub, "press") == 0) && (argc >= 4U)) {
@@ -86,11 +96,19 @@ bool bridge_input_command(uint8_t id, size_t argc, char* const p_args[])
         release(num(arg(4)), num(arg(5)));
     } else {
         bridge_resp(id, false, "usage: input tap x y | press x y [ms] | swipe x1 y1 x2 y2 [ms] | drag x1 y1 x2 y2 "
-                               "[hold_ms] [ms]");
+                               "[hold_ms] [ms] | down x y | move x y | up x y");
         return true;
     }
     bridge_resp(id, true, nullptr);
     return true;
+}
+
+void bridge_input_poll()
+{
+    if ((s_release_deadline_ms != 0U) && (static_cast<int32_t>(osal::tick_ms() - s_release_deadline_ms) >= 0)) {
+        s_release_deadline_ms = 0U;
+        fw::input_inject(false, 0, 0, false); // Trả quyền cho cảm ứng thật.
+    }
 }
 
 } // namespace runtime

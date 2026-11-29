@@ -221,6 +221,18 @@ common::Status Jd9365Display::read_row_scaled(uint32_t row, uint32_t scale, uint
     return common::Status::OK;
 }
 
+common::Status Jd9365Display::scanout(hal::ScanoutView& out) const
+{
+    if (m_p_frame_buffer == nullptr) {
+        return common::Status::ERR_STATE;
+    }
+    constexpr uint16_t DEG_PER_STEP = 90U;
+    // Logic -> vật lý là xoay NGƯỢC chiều kim đồng hồ (rotation.hpp): người xem xoay ngược lại = theo chiều kim đồng hồ.
+    out = hal::ScanoutView{static_cast<const uint16_t*>(m_p_frame_buffer), m_cfg.panel_width, m_cfg.panel_height,
+                           static_cast<uint16_t>(static_cast<uint16_t>(m_cfg.rotation) * DEG_PER_STEP)};
+    return common::Status::OK;
+}
+
 bool Jd9365Display::on_ppa_done(ppa_client_handle_t p_client, ppa_event_data_t* p_event, void* p_user_data)
 {
     (void)p_client;
