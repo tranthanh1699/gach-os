@@ -6,9 +6,11 @@
 
 #include "board_config.hpp"
 #include "drivers/pwm_backlight.hpp"
+#include "drivers/vfs.hpp"
 #include "esp32_mcal/esp32_clock.hpp"
 #include "esp32_mcal/esp32_http_client.hpp"
 #include "esp32_mcal/esp32_jpeg_encoder.hpp"
+#include "esp32_mcal/esp32_littlefs.hpp"
 #include "esp32_mcal/esp32_nvs_store.hpp"
 #include "esp32_mcal/esp32_pwm.hpp"
 #include "esp32_mcal/esp32_sd_filesystem.hpp"
@@ -26,10 +28,13 @@ namespace {
 
 constexpr const char* TAG = "board";
 constexpr const char* NVS_NAMESPACE = "gach_os";
+constexpr const char* DATA_PARTITION_LABEL = "data"; /**< partitions.csv */
 
 // ---- MCAL / thiết bị platform (cấp phát tĩnh) ----
 esp32_mcal::Esp32PwmChannel s_backlight_pwm;
 esp32_mcal::Esp32SdFileSystem s_sd;
+esp32_mcal::Esp32LittleFs s_data; // Flash trống sau coredump: "data/" trong cây file.
+drivers::Vfs s_vfs;               // Cây file chung: gốc = thẻ SD, "data", "proc" (runtime) gắn chồng.
 esp32_mcal::Esp32System s_system;
 esp32_mcal::Esp32NvsStore s_storage;
 esp32_mcal::Esp32Wifi s_wifi;
@@ -102,11 +107,14 @@ const Devices& board_init()
         s_devices.p_backlight = &s_backlight;
     }
 
-    // Thẻ SD tùy chọn: không có thẻ thì OS vẫn chạy, chỉ thiếu app cài thêm.
+    // Thẻ SD tùy chọn: không có thẻ thì OS vẫn chạy, chỉ thiếu app cài thêm (gốc cây file).
     const bool sd_ok = optional(s_sd.mount_sdmmc(SD_CARD), "SD card");
-    if (sd_ok) {
-        s_devices.p_fs = &s_sd;
+    s_vfs.set_root(sd_ok ? &s_sd : nullptr);
+    if (optional(s_data.mount(DATA_PARTITION_LABEL), "LittleFS /data")) {
+        (void)s_vfs.mount("data", s_data);
     }
+    s_devices.p_fs = &s_vfs;
+    s_devices.p_mounts = &s_vfs;
 
     // Buffer vẽ: dải ngang DRAW_BUFFER_LINES dòng theo chiều rộng logic (sau xoay).
     const size_t draw_bytes = static_cast<size_t>(s_display.width()) * DRAW_BUFFER_LINES * RGB565_BYTES;

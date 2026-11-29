@@ -59,6 +59,8 @@ struct Devices {
     IDebugPort* p_debug_port_alt = nullptr;
     /** Tùy chọn: bộ nén JPEG (phản chiếu màn hình `gach mirror`). */
     IImageEncoder* p_image_encoder = nullptr;
+    /** Tùy chọn: bảng mount của p_fs (VD runtime gắn "proc"). NULL = p_fs là một volume đơn. */
+    IMountTable* p_mounts = nullptr;
 };
 
 /**

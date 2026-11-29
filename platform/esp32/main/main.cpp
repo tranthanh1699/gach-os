@@ -81,6 +81,9 @@ extern "C" void app_main(void)
     if (common::is_ok(status)) {
         // App cài thêm (thẻ SD): lỗi không chặn khởi động OS.
         const common::Status rt_status = runtime::init(devices, fw::app_manager());
+        if (devices.p_mounts != nullptr) {
+            (void)devices.p_mounts->mount("proc", runtime::proc_fs(devices)); // proc/: trạng thái hệ thống dạng file.
+        }
         ESP_LOGI(TAG, "Runtime: %s, %u package(s)%s%s", common::is_ok(rt_status) ? "ready" : "unavailable",
                  static_cast<unsigned>(runtime::package_count()), (runtime::last_error()[0] != '\0') ? " - " : "",
                  runtime::last_error());

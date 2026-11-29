@@ -15,6 +15,7 @@
 
 namespace hal {
 struct Devices;
+class IFileSystem;
 }
 namespace fw {
 class AppManager;
@@ -202,6 +203,13 @@ common::Status bridge_start(const hal::Devices& devices);
  *        chạy trước (trước reboot / panic / watchdog). Gọi đầu app_main, sau khi cài backend log.
  */
 void log_history_set_persist(char* p_buf, size_t capacity);
+
+/**
+ * @brief Hệ thống file `proc/` (chỉ đọc): version, uptime, meminfo, cpu, tasks, wifi, apps, mounts.
+ * @param[in] devices Thiết bị của board (nguồn số liệu); giữ tham chiếu.
+ * @return Volume để gắn vào cây file (VD `devices.p_mounts->mount("proc", ...)`).
+ */
+hal::IFileSystem& proc_fs(const hal::Devices& devices);
 
 /** @return true khi máy tính đang có phiên trên cổng debug chính (UART): log chỉ đi dạng đóng khung ở đó. */
 bool bridge_session_on_primary();

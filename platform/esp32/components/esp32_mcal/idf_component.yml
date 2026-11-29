@@ -18,3 +18,6 @@ dependencies:
     version: "3.0.1"
     rules:
       - if: "target in [esp32p4]"
+  ## /data: LittleFS trên phần flash còn trống (VFS gach-os, không cần thẻ SD).
+  joltwallet/littlefs:
+    version: "1.23.3"

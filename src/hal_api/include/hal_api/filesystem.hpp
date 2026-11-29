@@ -154,6 +154,34 @@ public:
     }
 };
 
+/**
+ * @brief Bảng mount: gắn một hệ thống file vào cây chung dưới một tên (một đoạn đường dẫn), VD "data", "proc".
+ *        Gốc của cây là volume chính (thẻ SD); tên mount che thư mục cùng tên trên gốc.
+ */
+class IMountTable {
+public:
+    virtual ~IMountTable() = default;
+
+    /**
+     * @brief Gắn `fs` vào `p_name`.
+     * @param[in] p_name Một đoạn, không có '/', tối đa 15 ký tự.
+     * @return ERR_PARAM nếu tên sai / trùng, ERR_FULL nếu hết chỗ.
+     */
+    virtual common::Status mount(const char* p_name, IFileSystem& fs) = 0;
+
+    /** @return Số volume gắn chồng (không tính gốc). */
+    virtual size_t mount_count() const = 0;
+
+    /** @return Tên volume thứ index, NULL nếu ngoài dải. */
+    virtual const char* mount_name(size_t index) const = 0;
+
+    /** @return Volume thứ index, NULL nếu ngoài dải. */
+    virtual IFileSystem* mount_fs(size_t index) const = 0;
+
+    /** @return Volume gốc (thẻ SD), NULL nếu không có. */
+    virtual IFileSystem* root() const = 0;
+};
+
 } // namespace hal
 
 #endif /* HAL_API_FILESYSTEM_HPP */

@@ -8,10 +8,9 @@
 #include <cstddef>
 #include <cstdio>
 
-#include "common/non_copyable.hpp"
 #include "driver/gpio.h"
 #include "driver/spi_common.h"
-#include "hal_api/filesystem.hpp"
+#include "esp32_mcal/esp32_posix_filesystem.hpp"
 #include "sdmmc_cmd.h" // sdmmc_card_t là typedef struct ẩn danh -> không forward-declare được.
 #include "soc/soc_caps.h"
 
@@ -28,9 +27,8 @@ struct SdmmcConfig {
 #endif
 
 /** @brief Thẻ SD mount tại "/sd". Đường dẫn HAL tương đối được ánh xạ thành "/sd/<path>". */
-class Esp32SdFileSystem final : public hal::IFileSystem, private common::NonCopyable {
+class Esp32SdFileSystem final : public Esp32PosixFileSystem {
 public:
-    static constexpr size_t MAX_OPEN_FILES = 4U;
 
     Esp32SdFileSystem();
 
@@ -51,30 +49,12 @@ public:
     common::Status mount_sdmmc(const SdmmcConfig& cfg);
 #endif
 
-    bool is_mounted() const override { return m_is_mounted; }
-    common::Status open(const char* p_path, hal::OpenMode mode, hal::FileHandle& handle) override;
-    common::Status read(hal::FileHandle handle, uint8_t* p_buf, size_t len, size_t& read_len) override;
-    common::Status write(hal::FileHandle handle, const uint8_t* p_data, size_t len) override;
-    void close(hal::FileHandle handle) override;
-    bool exists(const char* p_path, bool& is_dir) override;
-    common::Status list_dir(const char* p_path, hal::DirCallback callback, void* p_ctx) override;
-    common::Status make_dir(const char* p_path) override;
-    common::Status remove(const char* p_path) override;
     common::Status get_capacity(uint64_t& total_bytes, uint64_t& free_bytes) override;
-    common::Status list_dir_detailed(const char* p_path, hal::DirCallback callback, void* p_ctx) override;
-    common::Status stat(const char* p_path, hal::DirEntry& entry) override;
-    common::Status rename(const char* p_from, const char* p_to) override;
     common::Status get_mount_info(hal::MountInfo& info) override;
-    common::Status touch(const char* p_path) override;
     common::Status format() override;
 
 private:
-    bool to_native(const char* p_path, char* p_out, size_t out_len) const;
-    FILE* file_of(hal::FileHandle handle) const;
-
-    FILE* m_files[MAX_OPEN_FILES];
     sdmmc_card_t* m_p_card;
-    bool m_is_mounted;
 };
 
 } // namespace esp32_mcal

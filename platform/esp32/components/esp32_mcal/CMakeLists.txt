@@ -10,7 +10,9 @@ idf_component_register(SRCS "src/esp32_clock.cpp"
                             "src/esp32_gpio.cpp"
                             "src/esp32_http_client.cpp"
                             "src/esp32_jpeg_encoder.cpp"
+                            "src/esp32_littlefs.cpp"
                             "src/esp32_nvs_store.cpp"
+                            "src/esp32_posix_filesystem.cpp"
                             "src/esp32_pwm.cpp"
                             "src/esp32_sd_filesystem.cpp"
                             "src/esp32_spi.cpp"
@@ -23,6 +25,6 @@ idf_component_register(SRCS "src/esp32_clock.cpp"
                                 esp_driver_sdmmc esp_driver_uart esp_event nvs_flash sdmmc
                        PRIV_REQUIRES mbedtls spi_flash ${ESP32_MCAL_WIFI_REQUIRES} esp_netif lwip fatfs esp_hw_support esp_driver_tsens
                                 app_update bootloader_support esp_partition esp_http_client mbedtls
-                                esp_app_format esp_psram heap espcoredump)
+                                esp_app_format esp_psram heap espcoredump joltwallet__littlefs)
 
 target_compile_options(${COMPONENT_LIB} PRIVATE ${OS_STRICT_FLAGS})
